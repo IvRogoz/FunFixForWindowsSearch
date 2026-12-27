@@ -4,11 +4,40 @@ use crate::SearchItem;
 
 pub(crate) struct SearchQuery {
     expr: SearchExpr,
+    scratch: Vec<char>,
 }
 
 enum SearchExpr {
-    Single(String),
-    Or(Vec<Vec<String>>),
+    Single(Term),
+    Or(Vec<Vec<Term>>),
+}
+
+enum Term {
+    Plain(String),
+    Wildcard(Vec<char>),
+}
+
+impl Term {
+    fn compile(text: String) -> Self {
+        if text.contains(['*', '?']) {
+            Self::Wildcard(text.chars().collect())
+        } else {
+            Self::Plain(text)
+        }
+    }
+
+    fn matches(&self, path: &str, scratch: &mut Vec<char>) -> bool {
+        match self {
+            // The name is a substring of the path. Only anchored wildcards need both checks.
+            Self::Plain(text) => contains_ascii_case_insensitive(path, text),
+            Self::Wildcard(pattern) => {
+                let name = file_name_from_path(path);
+                wildcard_match_ascii_insensitive(pattern, name, scratch)
+                    || (name.len() != path.len()
+                        && wildcard_match_ascii_insensitive(pattern, path, scratch))
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -20,23 +49,21 @@ enum QueryOp {
 impl SearchQuery {
     pub(crate) fn parse(query: &str) -> Self {
         let query = query.trim();
-        if let Some(groups) = parse_boolean_query(query) {
-            Self {
-                expr: SearchExpr::Or(groups),
-            }
-        } else {
-            Self {
-                expr: SearchExpr::Single(query.to_string()),
-            }
+        let expr = match parse_boolean_query(query) {
+            Some(groups) => SearchExpr::Or(groups),
+            None => SearchExpr::Single(Term::compile(query.to_owned())),
+        };
+        Self {
+            expr,
+            scratch: Vec::new(),
         }
     }
 
-    pub(crate) fn matches_item(&self, item: &SearchItem) -> bool {
+    pub(crate) fn matches_item(&mut self, item: &SearchItem) -> bool {
+        let mut matches = |term: &Term| term.matches(&item.path, &mut self.scratch);
         match &self.expr {
-            SearchExpr::Single(query) => query_matches_item(query, item),
-            SearchExpr::Or(groups) => groups
-                .iter()
-                .any(|terms| terms.iter().all(|term| query_matches_item(term, item))),
+            SearchExpr::Single(term) => matches(term),
+            SearchExpr::Or(groups) => groups.iter().any(|terms| terms.iter().all(&mut matches)),
         }
     }
 }
@@ -67,18 +94,7 @@ pub(crate) fn query_has_incomplete_boolean_logic(query: &str) -> bool {
     saw_operator && expecting_term
 }
 
-pub(crate) fn query_matches_item(query: &str, item: &SearchItem) -> bool {
-    let name = file_name_from_path(item.path.as_ref());
-    if query.contains('*') || query.contains('?') {
-        wildcard_match_ascii_insensitive(query, name)
-            || wildcard_match_ascii_insensitive(query, item.path.as_ref())
-    } else {
-        contains_ascii_case_insensitive(name, query)
-            || contains_ascii_case_insensitive(item.path.as_ref(), query)
-    }
-}
-
-fn parse_boolean_query(query: &str) -> Option<Vec<Vec<String>>> {
+fn parse_boolean_query(query: &str) -> Option<Vec<Vec<Term>>> {
     if query.is_empty() {
         return None;
     }
@@ -105,18 +121,15 @@ fn parse_boolean_query(query: &str) -> Option<Vec<Vec<String>>> {
     }
     terms.push(term_words.join(" "));
 
-    let mut groups: Vec<Vec<String>> = vec![Vec::new()];
+    let mut groups: Vec<Vec<Term>> = vec![Vec::new()];
     for (idx, term) in terms.into_iter().enumerate() {
-        groups.last_mut()?.push(term);
+        groups.last_mut()?.push(Term::compile(term));
         if let Some(QueryOp::Or) = operators.get(idx) {
             groups.push(Vec::new());
         }
     }
 
-    groups
-        .iter()
-        .all(|group| group.iter().all(|term| !term.trim().is_empty()))
-        .then_some(groups)
+    Some(groups)
 }
 
 fn parse_query_operator(word: &str) -> Option<QueryOp> {
@@ -166,9 +179,9 @@ pub(crate) fn contains_ascii_case_insensitive(haystack: &str, needle_lower_ascii
     false
 }
 
-fn wildcard_match_ascii_insensitive(pattern_lower_ascii: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern_lower_ascii.chars().collect();
-    let t: Vec<char> = text.chars().collect();
+fn wildcard_match_ascii_insensitive(p: &[char], text: &str, t: &mut Vec<char>) -> bool {
+    t.clear();
+    t.extend(text.chars());
 
     let (mut pi, mut ti) = (0usize, 0usize);
     let mut star_pi: Option<usize> = None;
@@ -256,11 +269,35 @@ mod tests {
             modified_unix_secs: 0,
             kind: SearchItemKind::File,
         };
-        assert!(query_matches_item("n*.txt", &item));
-        assert!(query_matches_item("*tmp*", &item));
-        assert!(wildcard_match_ascii_insensitive("caf?.txt", "café.TXT"));
-        assert!(wildcard_match_ascii_insensitive("*?é*.txt", "un café.TXT"));
-        assert!(!wildcard_match_ascii_insensitive("caf??.txt", "café.txt"));
+        assert!(SearchQuery::parse("n*.txt").matches_item(&item));
+        assert!(SearchQuery::parse("*tmp*").matches_item(&item));
+        let item = SearchItem {
+            path: "café.TXT".into(),
+            ..item
+        };
+        assert!(SearchQuery::parse("caf?.txt").matches_item(&item));
+        assert!(SearchQuery::parse("*?é*.txt").matches_item(&item));
+        assert!(!SearchQuery::parse("caf??.txt").matches_item(&item));
+    }
+
+    #[test]
+    fn compiled_wildcards_reuse_storage_across_terms_and_unicode_paths() {
+        let mut query = SearchQuery::parse("n*.txt AND *tmp* OR ?.rs");
+        for (path, expected) in [
+            (r"C:\tmp\notes.txt", true),
+            ("notes.txt", false),
+            ("😀.rs", true),
+            ("ab.rs", false),
+            ("a.rs", true),
+            (r"C:\tmp\N.txt", true),
+        ] {
+            let item = SearchItem {
+                path: path.into(),
+                modified_unix_secs: 0,
+                kind: SearchItemKind::File,
+            };
+            assert_eq!(query.matches_item(&item), expected, "{path}");
+        }
     }
 
     #[test]

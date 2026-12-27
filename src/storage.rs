@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
-    env, fs, io,
+    env, fs,
+    io::{self, BufReader, BufWriter, Write},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -12,6 +13,8 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{SearchItem, SearchItemKind, SearchScope};
+
+const SNAPSHOT_BUFFER_SIZE: usize = 64 * 1024;
 
 #[derive(Serialize, Deserialize)]
 struct ScopeIndexSnapshot {
@@ -97,7 +100,8 @@ pub(crate) fn load_scope_snapshot(
 
 fn load_snapshot_at(path: &Path, scope: &SearchScope, roots: &[String]) -> Option<Vec<SearchItem>> {
     if let Ok(file) = std::fs::File::open(path) {
-        if let Ok(snapshot) = bincode::deserialize_from::<_, ScopeIndexSnapshot>(file) {
+        let reader = BufReader::with_capacity(SNAPSHOT_BUFFER_SIZE, file);
+        if let Ok(snapshot) = bincode::deserialize_from::<_, ScopeIndexSnapshot>(reader) {
             if snapshot.version == 2 && snapshot.scope == scope.label() && snapshot.roots == roots {
                 return Some(
                     snapshot
@@ -150,8 +154,10 @@ pub(crate) fn persist_scope_snapshot_async(
         };
 
         let _ = write_snapshot(&path, ticket, &cancel, |file| {
-            bincode::serialize_into(file, &snapshot)
-                .map_err(|err| io::Error::new(io::ErrorKind::Other, err))
+            let mut writer = BufWriter::with_capacity(SNAPSHOT_BUFFER_SIZE, file);
+            bincode::serialize_into(&mut writer, &snapshot).map_err(io::Error::other)?;
+            // Report flush failures before write_snapshot syncs and replaces the old file.
+            writer.flush()
         });
     });
 }
@@ -267,6 +273,107 @@ fn write_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_root_keeps_cached_results_and_does_not_schedule_a_snapshot_write() {
+        check_missing_root(None);
+    }
+
+    #[test]
+    fn missing_root_does_not_restore_stale_entries_from_a_healthy_root() {
+        let healthy = format!(
+            "target/healthy-{}-{}",
+            std::process::id(),
+            NEXT_TICKET.fetch_add(1, Ordering::Relaxed)
+        );
+        fs::create_dir(&healthy).unwrap();
+        let fresh = Path::new(&healthy).join("fresh.txt");
+        fs::write(&fresh, b"fresh").unwrap();
+        check_missing_root(Some(&healthy));
+        fs::remove_file(fresh).unwrap();
+        fs::remove_dir(healthy).unwrap();
+    }
+
+    fn check_missing_root(healthy: Option<&str>) {
+        let scope = if healthy.is_some() {
+            SearchScope::AllLocalDrives
+        } else {
+            SearchScope::CurrentFolder
+        };
+        // A relative path exercises the walk fallback without opening a real volume.
+        let root = format!(
+            "missing-{}-{}",
+            std::process::id(),
+            NEXT_TICKET.fetch_add(1, Ordering::Relaxed)
+        );
+        assert!(!Path::new(&root).exists());
+        let mut roots = vec![root.clone()];
+        roots.extend(healthy.map(str::to_owned));
+        let path = scope_snapshot_path(&scope, &roots);
+        assert!(!path.exists());
+        let cached_path = format!(r"{root}\keep.txt");
+        let mut snapshot = ScopeIndexSnapshot {
+            version: 2,
+            scope: scope.label(),
+            roots: roots.clone(),
+            items: vec![SnapshotItem {
+                path: cached_path.clone(),
+                modified_unix_secs: 42,
+                kind: SnapshotItemKind::File,
+            }],
+        };
+        if let Some(dir) = healthy {
+            snapshot.items.push(SnapshotItem {
+                path: format!(r"{dir}\obsolete.txt"),
+                modified_unix_secs: 42,
+                kind: SnapshotItemKind::File,
+            });
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let ticket = reserve_write(&path).unwrap();
+        write_snapshot(&path, ticket, &cancel, |file| {
+            bincode::serialize_into(file, &snapshot).map_err(io::Error::other)
+        })
+        .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::indexing::run_fallback_index_job(
+            scope.clone(),
+            roots.clone(),
+            1,
+            tx,
+            cancel.clone(),
+        );
+        let mut results = None;
+        let mut loaded = false;
+        for event in rx {
+            match event {
+                crate::IndexEvent::SnapshotLoaded { .. } => loaded = true,
+                crate::IndexEvent::Done {
+                    items,
+                    unavailable_roots,
+                    ..
+                } => results = Some((items, unavailable_roots)),
+                _ => {}
+            }
+        }
+        cancel.store(true, Ordering::Release);
+        let latest = LATEST.get().unwrap().lock().unwrap()[&path];
+        let on_disk = load_scope_snapshot(&scope, &roots).unwrap();
+        fs::remove_file(path).unwrap();
+        assert!(loaded);
+        let (items, unavailable) = results.expect("scan did not finish");
+        assert_eq!(unavailable, 1);
+        assert!(items.iter().any(|i| &*i.path == cached_path));
+        if healthy.is_some() {
+            assert!(items.iter().any(|i| i.path.ends_with("fresh.txt")));
+            assert!(!items.iter().any(|i| i.path.ends_with("obsolete.txt")));
+        } else {
+            assert_eq!(items.len(), 1);
+        }
+        assert_eq!(latest, ticket);
+        assert_eq!(on_disk.len(), snapshot.items.len());
+        assert_eq!(&*on_disk[0].path, cached_path);
+    }
 
     #[test]
     fn portable_data_stays_beside_the_executable() {

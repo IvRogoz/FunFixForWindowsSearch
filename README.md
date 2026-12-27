@@ -16,7 +16,14 @@ Download `rustsearch.exe` or the Windows x64 ZIP from the [latest release](https
 
 The NTFSearch About banner appears for two seconds on the first visible startup frame. Indexing, search and commands keep working during the banner. Open `/about` to view it again until dismissed.
 
-See the [changelog](CHANGELOG.md) for fixes and release validation.
+## What's new in v0.1.14
+
+- **Switch drives without retyping your search.** Enter `/d: ReadMe` to search drive D. The search box keeps `ReadMe` editable while the index loads. This also works with `/all` and `/entire`.
+- **Keep cached results during incomplete scans.** If a location can't be scanned, NTFSearch reports it, uses cached matches for that location when available, and keeps fresh results from the others. The last complete snapshot stays intact.
+- **Get the correct path after a folder change.** If NTFS reports a file before its parent folder, NTFSearch corrects the file's path and checks whether it belongs in the current search when the folder appears.
+- **Search large indexes faster.** Wildcards and `/latest` do less work per file. Snapshots load and save faster. When a folder moves or disappears, NTFSearch uses the folder tree to find the affected files.
+
+See the [changelog](CHANGELOG.md#v0114---2026-12-27) for benchmark results and release checks.
 
 ## Function demos
 
@@ -116,6 +123,4 @@ The test creates its own files under `target/live-usn`, verifies file/folder cha
 
 The regular suite also includes `indexing_ntfs::imp::recovery_simulations`. These in-memory tests run the production recovery loop with mocked device responses and snapshot writes. They cover journal resets, lost history, disconnection/reconnection, failed rebuilds, cancellation, handle cleanup, and continued updates from other drives, without accessing real drives or journals.
 
-For v0.1.12, all 51 regular tests and the separate live-USN test passed. Actual journal reset and physical drive disconnection were not performed; those recovery paths were tested only through simulations.
-
-For v0.1.13, all 54 regular tests passed, including the startup timer and background-work checks. The GPU and soft startup views were rendered and checked offscreen. The separate live-USN test was not rerun for these startup/UI changes.
+For v0.1.14, all 76 regular tests passed in both debug and release builds. The separate live test passed on a real NTFS journal using an isolated release test executable. Journal resets and drive disconnections were tested in simulations only.

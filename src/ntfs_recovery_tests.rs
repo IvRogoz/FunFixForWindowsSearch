@@ -33,7 +33,7 @@ fn state(drive: char, id: usize, name: &str) -> NtfsVolumeState {
         journal_id: 7,
         next_usn: 100,
         nodes: nodes(name),
-        path_cache: HashMap::from([(1, path.clone())]),
+        children: HashMap::from([(0, HashSet::from([1]))]),
         id_to_path: HashMap::from([(1, path)]),
     }
 }
@@ -48,6 +48,7 @@ struct FakeIo {
     snapshots: Vec<Vec<String>>,
     cancel: Option<Arc<AtomicBool>>,
     cancel_on_open: bool,
+    cancel_on_snapshot: Option<usize>,
     pauses: usize,
     stop_after: usize,
 }
@@ -88,7 +89,7 @@ impl JournalIo for FakeIo {
         if !success {
             return None;
         }
-        state.nodes.insert(
+        state.insert_node(
             2,
             NtfsNode {
                 parent_id: 0,
@@ -109,7 +110,7 @@ impl JournalIo for FakeIo {
         _: SearchScope,
         _: Vec<String>,
         items: Vec<SearchItem>,
-        _: Arc<AtomicBool>,
+        cancel: Arc<AtomicBool>,
     ) {
         self.snapshots.push(
             items
@@ -117,6 +118,9 @@ impl JournalIo for FakeIo {
                 .map(|item| item.path.to_string())
                 .collect(),
         );
+        if self.cancel_on_snapshot == Some(self.snapshots.len()) {
+            cancel.store(true, Ordering::Relaxed);
+        }
     }
     fn pause(&mut self) {
         self.pauses += 1;
@@ -144,7 +148,10 @@ fn live(
         &tx,
         cancel,
         states,
-        fallback,
+        Scan {
+            items: fallback,
+            ..Scan::default()
+        },
         IndexBackend::NtfsUsnLiveMixed,
         io,
     );
@@ -177,12 +184,38 @@ fn reset_and_lost_range_rebuild_only_affected_state() {
         assert_eq!(s.next_usn, j.NextUsn);
         assert_eq!(s.nodes[&1].name, "new.txt");
         assert_eq!(s.id_to_path[&1], "C:\\new.txt");
-        assert_eq!(s.path_cache[&1], "C:\\new.txt");
+        assert_eq!(s.children[&0], HashSet::from([1]));
         assert_eq!(io.enumerated_ranges, vec![(j.FirstUsn, j.NextUsn)]);
         assert_eq!(other.nodes[&1].name, "other.txt");
         assert_eq!(io.closed, vec![1]);
     }
 }
+#[test]
+fn rebuild_refreshes_child_links_before_subsequent_deletion() {
+    let mut s = state('C', 1, "old.txt");
+    let mut replacement = nodes("folder");
+    replacement.get_mut(&1).unwrap().is_dir = true;
+    replacement.insert(
+        2,
+        NtfsNode {
+            parent_id: 1,
+            name: "child.txt".into(),
+            is_dir: false,
+            modified_unix_secs: 0,
+            file_attributes: 0,
+        },
+    );
+    let mut io = FakeIo::default();
+    io.opens.push_back(('C', Some((2, journal(8, 0, 200)))));
+    io.enumerations.push_back((2, Some(replacement), false));
+    let cancel = AtomicBool::new(false);
+    assert!(recover(&mut s, &mut io, &cancel));
+    let deleted = remove_ntfs_node_and_descendants(&mut s, 1, &cancel).unwrap();
+    let batch = journal_batch_from_changes(&mut s, HashSet::new(), deleted, &cancel).unwrap();
+    assert_eq!(batch.deleted_paths, [r"C:\folder", r"C:\folder\child.txt"]);
+    assert!(s.nodes.is_empty() && s.children.is_empty() && s.id_to_path.is_empty());
+}
+
 #[test]
 fn resumable_journal_preserves_cursor_and_nodes() {
     for (first, next) in [(100, 200), (0, 100)] {
@@ -334,6 +367,51 @@ fn reset_reconnect_publishes_all_volumes_and_fallback() {
 }
 
 #[test]
+fn incomplete_fallback_keeps_cached_paths_through_live_recovery_without_saving() {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut io = FakeIo {
+        cancel: Some(cancel.clone()),
+        stop_after: 2,
+        ..Default::default()
+    };
+    io.polls.extend([('C', false), ('C', true)]);
+    io.opens.push_back(('C', Some((2, journal(8, 0, 200)))));
+    io.enumerations
+        .push_back((2, Some(nodes("new.txt")), false));
+    let fallback = Scan {
+        items: vec![SearchItem {
+            path: r"E:\cached.txt".into(),
+            modified_unix_secs: 0,
+            kind: SearchItemKind::File,
+        }],
+        unavailable_roots: vec!["e:\\".into()],
+    };
+    let (tx, rx) = mpsc::channel();
+    run_live_states(
+        SearchScope::AllLocalDrives,
+        &[],
+        1,
+        &tx,
+        &cancel,
+        vec![state('C', 1, "old.txt")],
+        fallback,
+        IndexBackend::NtfsUsnLiveMixed,
+        &mut io,
+    );
+    let events: Vec<_> = rx.try_iter().collect();
+    let done = paths(&events);
+    assert_eq!(done.len(), 2);
+    assert!(done
+        .iter()
+        .all(|paths| paths.iter().any(|p| p == r"E:\cached.txt")));
+    assert!(done[1].iter().any(|p| p == r"C:\new.txt"));
+    assert!(events
+        .iter()
+        .any(|event| matches!(event, IndexEvent::Delta { .. })));
+    assert!(io.snapshots.is_empty());
+}
+
+#[test]
 fn failed_rebuild_publishes_no_replacement_and_other_drive_keeps_updating() {
     let cancel = Arc::new(AtomicBool::new(false));
     let mut io = FakeIo {
@@ -380,6 +458,26 @@ fn cancellation_during_rebuild_emits_no_partial_corpus_and_closes_all_handles() 
     assert_eq!(io.closed, vec![3, 1, 2]);
 }
 #[test]
+fn cancellation_at_initial_or_recovery_snapshot_stops_before_publishing() {
+    for snapshot in [1, 2] {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut io = FakeIo {
+            cancel_on_snapshot: Some(snapshot),
+            ..FakeIo::default()
+        };
+        io.polls.push_back(('C', false));
+        io.opens.push_back(('C', Some((2, journal(8, 0, 200)))));
+        io.enumerations
+            .push_back((2, Some(nodes("new.txt")), false));
+        let events = live(&mut io, vec![state('C', 1, "old.txt")], vec![], &cancel);
+        assert_eq!(io.snapshots.len(), snapshot);
+        assert_eq!(paths(&events), io.snapshots[..snapshot - 1]);
+        assert_eq!(io.observed.len(), snapshot - 1);
+        assert_eq!(io.closed, if snapshot == 1 { vec![1] } else { vec![1, 2] });
+    }
+}
+
+#[test]
 fn disconnected_receiver_closes_every_handle() {
     let cancel = Arc::new(AtomicBool::new(false));
     let mut io = FakeIo::default();
@@ -392,7 +490,7 @@ fn disconnected_receiver_closes_every_handle() {
         &tx,
         &cancel,
         vec![state('C', 1, "a"), state('D', 2, "b")],
-        vec![],
+        Scan::default(),
         IndexBackend::NtfsUsnLive,
         &mut io,
     );

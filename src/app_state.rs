@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc, Arc,
@@ -14,8 +13,8 @@ use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 type TrayInit = (Option<TrayIcon>, Option<MenuId>, Option<MenuId>);
 
 use crate::commands::{
-    apply_command_choice, command_menu_items, format_latest_window, is_exact_directive_token,
-    parse_scope_directive,
+    apply_command_choice, format_latest_window, is_exact_directive_token, matching_commands,
+    parse_scope_directive, Command,
 };
 use crate::indexing;
 use crate::platform::{is_process_elevated, open_path, request_self_elevation, reveal_path};
@@ -28,8 +27,7 @@ use crate::{
     debug_log, estimate_index_memory_bytes, IndexBackend, IndexEvent, RendererModeRequest,
     SearchItem, SearchScope, WindowModeRequest, DEFAULT_LATEST_WINDOW_SECS, DEFAULT_RESULT_ROWS,
     DELTA_REFRESH_COOLDOWN, KEYBOARD_PAGE_JUMP, MAX_INDEX_EVENTS_PER_TICK, MAX_RESULT_ROWS,
-    MAX_SEARCH_EVENTS_PER_TICK, MIN_RESULT_ROWS, QUERY_DEBOUNCE_DELAY, UNKNOWN_TS,
-    VISIBLE_RESULTS_LIMIT,
+    MAX_SEARCH_EVENTS_PER_TICK, MIN_RESULT_ROWS, QUERY_DEBOUNCE_DELAY, VISIBLE_RESULTS_LIMIT,
 };
 
 pub(crate) struct TickOutcome {
@@ -43,8 +41,11 @@ pub(crate) struct TickOutcome {
 pub(crate) struct AppState {
     pub(crate) raw_query: String,
     pub(crate) query: String,
-    pub(crate) all_items: Vec<SearchItem>,
-    item_positions: HashMap<Box<str>, usize>,
+    pub(crate) indexed_count: usize,
+    // Keep an immediate empty-query preview, never a second full index.
+    first_rows: Option<Vec<SearchItem>>,
+    corpus_id: u64,
+    tracking_id: u64,
     pub(crate) items: Vec<SearchItem>,
     pub(crate) selected: usize,
     pub(crate) last_action: String,
@@ -58,6 +59,7 @@ pub(crate) struct AppState {
     pub(crate) scope: SearchScope,
     pub(crate) command_selected: usize,
     pub(crate) index_rx: Option<mpsc::Receiver<IndexEvent>>,
+    run_index_job: fn(SearchScope, u64, mpsc::Sender<IndexEvent>, Arc<AtomicBool>),
     index_cancel: Option<Arc<AtomicBool>>,
     pub(crate) index_job_counter: u64,
     pub(crate) active_index_job: Option<u64>,
@@ -81,7 +83,6 @@ pub(crate) struct AppState {
     pub(crate) search_rx: mpsc::Receiver<SearchEvent>,
     pub(crate) search_generation: u64,
     pub(crate) active_search_job: Option<u64>,
-    pub(crate) active_search_query: Option<String>,
     pub(crate) active_search_cursor: usize,
     pub(crate) needs_search_refresh: bool,
     pub(crate) next_search_refresh_at: Instant,
@@ -89,7 +90,6 @@ pub(crate) struct AppState {
     pub(crate) latest_window_secs: i64,
     pub(crate) tracking_enabled: bool,
     pub(crate) result_rows: usize,
-    pub(crate) recent_event_by_path: HashMap<Box<str>, i64>,
     pub(crate) changes_added_since_index: usize,
     pub(crate) changes_updated_since_index: usize,
     pub(crate) changes_deleted_since_index: usize,
@@ -129,8 +129,10 @@ impl AppState {
         let mut app = Self {
             raw_query: String::new(),
             query: String::new(),
-            all_items: Vec::new(),
-            item_positions: HashMap::new(),
+            indexed_count: 0,
+            first_rows: Some(Vec::new()),
+            corpus_id: 0,
+            tracking_id: 0,
             items: Vec::new(),
             selected: 0,
             last_action: "Indexing files...".to_string(),
@@ -144,6 +146,7 @@ impl AppState {
             scope: startup_scope,
             command_selected: 0,
             index_rx: None,
+            run_index_job: indexing::run_index_job,
             index_cancel: None,
             index_job_counter: 0,
             active_index_job: None,
@@ -167,7 +170,6 @@ impl AppState {
             search_rx,
             search_generation: 0,
             active_search_job: None,
-            active_search_query: None,
             active_search_cursor: 0,
             needs_search_refresh: false,
             next_search_refresh_at: Instant::now(),
@@ -175,7 +177,6 @@ impl AppState {
             latest_window_secs: DEFAULT_LATEST_WINDOW_SECS,
             tracking_enabled: true,
             result_rows: DEFAULT_RESULT_ROWS,
-            recent_event_by_path: HashMap::new(),
             changes_added_since_index: 0,
             changes_updated_since_index: 0,
             changes_deleted_since_index: 0,
@@ -237,12 +238,8 @@ impl AppState {
             self.query_edit_counter,
         ));
 
-        let suggestions = command_menu_items(&self.raw_query, self.tracking_enabled);
-        if suggestions.is_empty() {
-            self.command_selected = 0;
-        } else {
-            self.command_selected = self.command_selected.min(suggestions.len() - 1);
-        }
+        let count = matching_commands(&self.raw_query, self.tracking_enabled).count();
+        self.command_selected = self.command_selected.min(count.saturating_sub(1));
     }
 
     pub(crate) fn activate_selected(&mut self) {
@@ -260,21 +257,18 @@ impl AppState {
             return;
         }
 
-        let suggestions = command_menu_items(&self.raw_query, self.tracking_enabled);
         let first_token = self.raw_query.split_whitespace().next().unwrap_or("");
-
         if is_exact_directive_token(first_token, self.tracking_enabled) {
             self.apply_raw_query(self.raw_query.clone(), true);
-            return;
-        }
-
-        if !suggestions.is_empty() {
-            if let Some(choice) = suggestions.get(self.command_selected) {
+        } else if first_token.starts_with('/') {
+            let choice = matching_commands(&self.raw_query, self.tracking_enabled)
+                .nth(self.command_selected);
+            if let Some(choice) = choice {
                 let new_raw = apply_command_choice(&self.raw_query, choice.command);
                 self.apply_raw_query(new_raw, true);
+            } else {
+                self.last_action = format!("Unknown command: {}", first_token);
             }
-        } else if self.raw_query.trim_start().starts_with('/') {
-            self.last_action = format!("Unknown command: {}", first_token);
         } else if self.results_ready() {
             if let Some(item) = self.items.get(self.selected) {
                 self.last_action = path_action_status("Open", &item.path, open(&item.path));
@@ -298,73 +292,48 @@ impl AppState {
         self.panel_visible = false;
     }
 
+    fn navigate(&mut self, next: impl FnOnce(usize, usize) -> usize) {
+        let suggestions = matching_commands(&self.raw_query, self.tracking_enabled).count();
+        let (selected, len) = if suggestions > 0 {
+            (&mut self.command_selected, suggestions)
+        } else {
+            (&mut self.selected, self.items.len())
+        };
+        if len > 0 {
+            *selected = next(*selected, len - 1);
+        }
+    }
+
     pub(crate) fn on_move_down(&mut self) {
         if self.show_quick_help_overlay && !self.show_startup_about {
             self.quick_help_selected_action = 1;
-            return;
-        }
-        let suggestions = command_menu_items(&self.raw_query, self.tracking_enabled);
-        let command_mode = !suggestions.is_empty();
-        if command_mode {
-            self.command_selected = (self.command_selected + 1).min(suggestions.len() - 1);
-        } else if !self.items.is_empty() {
-            self.selected = (self.selected + 1).min(self.items.len() - 1);
+        } else {
+            self.navigate(|selected, last| selected.saturating_add(1).min(last));
         }
     }
 
     pub(crate) fn on_move_up(&mut self) {
         if self.show_quick_help_overlay && !self.show_startup_about {
             self.quick_help_selected_action = 0;
-            return;
-        }
-        let suggestions = command_menu_items(&self.raw_query, self.tracking_enabled);
-        let command_mode = !suggestions.is_empty();
-        if command_mode {
-            self.command_selected = self.command_selected.saturating_sub(1);
-        } else if !self.items.is_empty() {
-            self.selected = self.selected.saturating_sub(1);
+        } else {
+            self.navigate(|selected, _| selected.saturating_sub(1));
         }
     }
 
     pub(crate) fn on_page_down(&mut self) {
-        let suggestions = command_menu_items(&self.raw_query, self.tracking_enabled);
-        let command_mode = !suggestions.is_empty();
-        if command_mode {
-            self.command_selected =
-                (self.command_selected + KEYBOARD_PAGE_JUMP).min(suggestions.len() - 1);
-        } else if !self.items.is_empty() {
-            self.selected = (self.selected + KEYBOARD_PAGE_JUMP).min(self.items.len() - 1);
-        }
+        self.navigate(|selected, last| selected.saturating_add(KEYBOARD_PAGE_JUMP).min(last));
     }
 
     pub(crate) fn on_page_up(&mut self) {
-        let suggestions = command_menu_items(&self.raw_query, self.tracking_enabled);
-        let command_mode = !suggestions.is_empty();
-        if command_mode {
-            self.command_selected = self.command_selected.saturating_sub(KEYBOARD_PAGE_JUMP);
-        } else if !self.items.is_empty() {
-            self.selected = self.selected.saturating_sub(KEYBOARD_PAGE_JUMP);
-        }
+        self.navigate(|selected, _| selected.saturating_sub(KEYBOARD_PAGE_JUMP));
     }
 
     pub(crate) fn on_home(&mut self) {
-        let suggestions = command_menu_items(&self.raw_query, self.tracking_enabled);
-        let command_mode = !suggestions.is_empty();
-        if command_mode {
-            self.command_selected = 0;
-        } else if !self.items.is_empty() {
-            self.selected = 0;
-        }
+        self.navigate(|_, _| 0);
     }
 
     pub(crate) fn on_end(&mut self) {
-        let suggestions = command_menu_items(&self.raw_query, self.tracking_enabled);
-        let command_mode = !suggestions.is_empty();
-        if command_mode {
-            self.command_selected = suggestions.len() - 1;
-        } else if !self.items.is_empty() {
-            self.selected = self.items.len() - 1;
-        }
+        self.navigate(|_, last| last);
     }
 
     pub(crate) fn on_alt_enter(&mut self) {
@@ -390,207 +359,134 @@ impl AppState {
         self.pending_query = None;
         self.needs_search_refresh = false;
         self.raw_query = raw_query;
-        let command_invocation = self.raw_query.trim_start().starts_with('/');
-
         let parsed = parse_scope_directive(&self.raw_query);
         self.query = parsed.clean_query;
+        let command = parsed.command.filter(|_| execute_directives);
 
-        if !execute_directives {
+        if matches!(command, None | Some(Command::Scope(_))) {
             let cmd = self.raw_query.trim_start();
             if !cmd.starts_with("/latest") && !cmd.starts_with("/last") {
                 self.latest_only_mode = false;
             }
+        }
+        if let Some(command) = command {
+            self.execute_command(command);
+        } else {
             self.schedule_search_from_current_query();
-            return;
         }
+    }
 
-        if parsed.test_progress {
-            self.visual_progress_test_active = true;
-            self.indexing_in_progress = true;
-            self.indexing_progress = 0.0;
-            self.last_action = "Running visual progress test".to_string();
-            if command_invocation {
-                self.clear_command_input();
+    fn execute_command(&mut self, command: Command) {
+        match command {
+            Command::Scope(scope) => return self.apply_scope_command(scope),
+            Command::TestProgress => {
+                self.visual_progress_test_active = true;
+                self.indexing_in_progress = true;
+                self.indexing_progress = 0.0;
+                self.last_action = "Running visual progress test".to_string();
             }
-            return;
-        }
-
-        if parsed.exit_app {
-            self.should_exit = true;
-            if command_invocation {
-                self.clear_command_input();
-            }
-            return;
-        }
-
-        if parsed.elevate_app {
-            if self.is_elevated {
-                self.last_action = "Already elevated".to_string();
-                return;
-            }
-
-            match request_self_elevation(&self.scope) {
-                Ok(()) => {
-                    self.should_exit = true;
-                    if command_invocation {
-                        self.clear_command_input();
-                    }
+            Command::Exit => self.should_exit = true,
+            Command::Elevate => {
+                if self.is_elevated {
+                    self.last_action = "Already elevated".to_string();
                     return;
                 }
-                Err(err) => {
-                    self.last_action = err;
-                    if command_invocation {
-                        self.clear_command_input();
-                    }
-                    return;
+                match request_self_elevation(&self.scope) {
+                    Ok(()) => self.should_exit = true,
+                    Err(err) => self.last_action = err,
                 }
             }
-        }
-
-        if parsed.latest_only {
-            if !self.tracking_enabled {
+            Command::Latest(_) if !self.tracking_enabled => {
                 self.last_action = "Tracking is off (use /track to enable)".to_string();
-                if command_invocation {
-                    self.clear_command_input();
+            }
+            Command::Latest(window) => {
+                self.latest_only_mode = true;
+                if let Some(seconds) = window {
+                    self.latest_window_secs = seconds;
                 }
-                return;
+                self.query.clear();
+                self.last_action = format!(
+                    "Showing files changed in last {}",
+                    format_latest_window(self.latest_window_secs)
+                );
+                self.schedule_search_from_current_query();
             }
-
-            self.latest_only_mode = true;
-            if let Some(window_secs) = parsed.latest_window_secs {
-                self.latest_window_secs = window_secs;
+            Command::ToggleTracking => {
+                // Clearing history interrupts a scan. Retire its generation before
+                // clear_command_input decides whether to request new results.
+                self.cancel_active_search();
+                self.tracking_enabled = !self.tracking_enabled;
+                self.latest_only_mode = false;
+                self.tracking_id = self.tracking_id.wrapping_add(1);
+                let _ = self.search_tx.send(SearchWorkerMessage::ClearRecentEvents);
+                if self.tracking_enabled {
+                    self.last_action = "Tracking enabled".to_string();
+                } else {
+                    self.last_action = "Tracking disabled".to_string();
+                    self.changes_added_since_index = 0;
+                    self.changes_updated_since_index = 0;
+                    self.changes_deleted_since_index = 0;
+                }
             }
-            self.query.clear();
-            self.last_action = format!(
-                "Showing files changed in last {}",
-                format_latest_window(self.latest_window_secs)
-            );
-            self.schedule_search_from_current_query();
-            if command_invocation {
-                self.clear_command_input();
+            Command::ToggleFullscreen => {
+                self.pending_window_mode_request = Some(WindowModeRequest::ToggleFullscreen);
+                self.last_action = "Toggling fullscreen".to_string();
             }
-            return;
-        }
-
-        if parsed.toggle_tracking {
-            self.tracking_enabled = !self.tracking_enabled;
-            self.latest_only_mode = false;
-            self.recent_event_by_path.clear();
-            let _ = self.search_tx.send(SearchWorkerMessage::ClearRecentEvents);
-            if self.tracking_enabled {
-                self.last_action = "Tracking enabled".to_string();
-            } else {
-                self.last_action = "Tracking disabled".to_string();
-                self.changes_added_since_index = 0;
-                self.changes_updated_since_index = 0;
-                self.changes_deleted_since_index = 0;
+            Command::ToggleFullHeight => {
+                self.pending_window_mode_request = Some(WindowModeRequest::ToggleFullHeight);
+                self.last_action = "Toggling full-height mode".to_string();
             }
-            if command_invocation {
-                self.clear_command_input();
-            }
-            return;
-        }
-
-        if parsed.toggle_fullscreen {
-            self.pending_window_mode_request = Some(WindowModeRequest::ToggleFullscreen);
-            self.last_action = "Toggling fullscreen".to_string();
-            if command_invocation {
-                self.clear_command_input();
-            }
-            return;
-        }
-
-        if parsed.toggle_fullheight {
-            self.pending_window_mode_request = Some(WindowModeRequest::ToggleFullHeight);
-            self.last_action = "Toggling full-height mode".to_string();
-            if command_invocation {
-                self.clear_command_input();
-            }
-            return;
-        }
-
-        if parsed.result_rows_directive {
-            if let Some(rows) = parsed.result_rows {
+            Command::Rows(Some(rows)) => {
                 self.result_rows = rows.clamp(MIN_RESULT_ROWS, MAX_RESULT_ROWS);
                 self.pending_window_mode_request =
                     Some(WindowModeRequest::SetResultRows(self.result_rows));
                 self.last_action = format!("Showing {} result rows", self.result_rows);
-            } else {
+            }
+            Command::Rows(None) => {
                 self.last_action =
                     format!("Usage: /rows N ({}-{})", MIN_RESULT_ROWS, MAX_RESULT_ROWS);
             }
-            if command_invocation {
-                self.clear_command_input();
+            Command::Gpu => {
+                self.pending_renderer_mode_request = Some(RendererModeRequest::Gpu);
+                self.last_action = "Switching renderer to GPU".to_string();
+            }
+            Command::Soft => {
+                self.pending_renderer_mode_request = Some(RendererModeRequest::Soft);
+                self.last_action = "Switching renderer to soft".to_string();
+            }
+            Command::About => {
+                self.show_about_overlay = true;
+                self.last_action = "Showing about info".to_string();
+            }
+            Command::Reindex => {
+                self.latest_only_mode = false;
+                self.query.clear();
+                self.last_action = format!("Reindexing scope: {}", self.scope.label());
+                self.begin_index(self.scope.clone());
+            }
+        }
+        if self.raw_query.trim_start().starts_with('/') {
+            self.clear_command_input();
+        }
+    }
+
+    fn apply_scope_command(&mut self, new_scope: SearchScope) {
+        if self.raw_query.trim_start().starts_with('/') {
+            // Strip the scope directive, leaving the search terms editable.
+            self.raw_query.clone_from(&self.query);
+            self.command_selected = 0;
+        }
+        if self.indexing_in_progress && self.scope == new_scope {
+            self.last_action = format!("Already indexing scope: {}", self.scope.label());
+            if self.indexing_is_refresh {
+                self.schedule_search_from_current_query();
             }
             return;
         }
 
-        if parsed.switch_renderer_gpu {
-            self.pending_renderer_mode_request = Some(RendererModeRequest::Gpu);
-            self.last_action = "Switching renderer to GPU".to_string();
-            if command_invocation {
-                self.clear_command_input();
-            }
-            return;
-        }
-
-        if parsed.switch_renderer_soft {
-            self.pending_renderer_mode_request = Some(RendererModeRequest::Soft);
-            self.last_action = "Switching renderer to soft".to_string();
-            if command_invocation {
-                self.clear_command_input();
-            }
-            return;
-        }
-
-        if parsed.show_about {
-            self.show_about_overlay = true;
-            self.last_action = "Showing about info".to_string();
-            if command_invocation {
-                self.clear_command_input();
-            }
-            return;
-        }
-
-        if parsed.reindex_current_scope {
-            self.latest_only_mode = false;
-            self.query.clear();
-            self.last_action = format!("Reindexing scope: {}", self.scope.label());
-            self.begin_index(self.scope.clone());
-            if command_invocation {
-                self.clear_command_input();
-            }
-            return;
-        }
-
-        let cmd = self.raw_query.trim_start();
-        if !cmd.starts_with("/latest") && !cmd.starts_with("/last") {
-            self.latest_only_mode = false;
-        }
-
-        if let Some(new_scope) = parsed.scope_override {
-            if self.indexing_in_progress && self.scope == new_scope {
-                self.last_action = format!("Already indexing scope: {}", self.scope.label());
-                if command_invocation {
-                    self.clear_command_input();
-                }
-                return;
-            }
-
-            self.scope = new_scope;
-            self.all_items.clear();
-            self.item_positions.clear();
-            self.items.clear();
-            self.selected = 0;
-            self.last_action = format!("Indexing scope: {}", self.scope.label());
-            self.begin_index(self.scope.clone());
-            if command_invocation {
-                self.clear_command_input();
-            }
-            return;
-        }
-
-        self.schedule_search_from_current_query();
+        self.scope = new_scope;
+        self.last_action = format!("Indexing scope: {}", self.scope.label());
+        self.begin_index(self.scope.clone());
     }
 
     fn clear_command_input(&mut self) {
@@ -629,7 +525,9 @@ impl AppState {
         self.selected = 0;
         let _ = self.search_tx.send(SearchWorkerMessage::Clear);
         self.needs_search_refresh = false;
-        self.recent_event_by_path.clear();
+        self.first_rows = Some(Vec::new());
+        self.indexed_count = 0;
+        self.corpus_id = self.corpus_id.wrapping_add(1);
         self.changes_added_since_index = 0;
         self.changes_updated_since_index = 0;
         self.changes_deleted_since_index = 0;
@@ -637,8 +535,9 @@ impl AppState {
         let (tx, rx) = mpsc::channel::<IndexEvent>();
         self.index_rx = Some(rx);
 
+        let run_index_job = self.run_index_job;
         thread::spawn(move || {
-            indexing::run_index_job(scope, job_id, tx, cancel);
+            run_index_job(scope, job_id, tx, cancel);
         });
     }
 
@@ -700,27 +599,7 @@ impl AppState {
             let Ok(event) = self.search_rx.try_recv() else {
                 break;
             };
-
-            match event {
-                SearchEvent::Progress {
-                    generation,
-                    scanned,
-                    total,
-                } => {
-                    if self.active_search_job == Some(generation) {
-                        self.active_search_cursor = scanned.min(total);
-                    }
-                }
-                SearchEvent::Done { generation, items } => {
-                    if self.active_search_job == Some(generation) {
-                        self.items = items;
-                        self.active_search_job = None;
-                        self.active_search_query = None;
-                        self.active_search_cursor = 0;
-                        self.clamp_selected();
-                    }
-                }
-            }
+            self.handle_search_event(event);
         }
 
         self.process_index_events(&mut out);
@@ -792,6 +671,52 @@ impl AppState {
         out
     }
 
+    fn handle_search_event(&mut self, event: SearchEvent) {
+        match event {
+            SearchEvent::Progress {
+                generation,
+                scanned,
+                total,
+            } if self.active_search_job == Some(generation) => {
+                self.active_search_cursor = scanned.min(total);
+            }
+            SearchEvent::Done { generation, items }
+                if self.active_search_job == Some(generation) =>
+            {
+                self.items = items;
+                self.active_search_job = None;
+                self.active_search_cursor = 0;
+                self.clamp_selected();
+            }
+            SearchEvent::DeltaApplied {
+                corpus_id,
+                tracking_id,
+                total,
+                stats,
+            } if corpus_id == self.corpus_id => {
+                self.indexed_count = total;
+                self.index_memory_bytes = self
+                    .index_memory_bytes
+                    .saturating_add(stats.bytes_added)
+                    .saturating_sub(stats.bytes_removed);
+                if tracking_id == Some(self.tracking_id) {
+                    self.changes_added_since_index += stats.added;
+                    self.changes_updated_since_index += stats.updated;
+                    self.changes_deleted_since_index += stats.deleted;
+                }
+                if tracking_id == self.tracking_enabled.then_some(self.tracking_id) {
+                    self.last_action = format!(
+                        "Live index update: {} items [{}]",
+                        total,
+                        self.scope.label()
+                    );
+                }
+            }
+            // An index replacement or newer query superseded this response.
+            _ => {}
+        }
+    }
+
     fn process_index_events(&mut self, out: &mut TickOutcome) {
         if let Some(rx) = &self.index_rx {
             let mut pending = Vec::new();
@@ -806,15 +731,12 @@ impl AppState {
                 match event {
                     IndexEvent::SnapshotLoaded { job_id, items } => {
                         if self.active_index_job == Some(job_id) {
-                            self.all_items = items;
-                            self.item_positions = crate::corpus::item_positions(&self.all_items);
                             self.indexing_is_refresh = true;
-                            self.recompute_index_memory_bytes();
-                            self.push_corpus_to_search_worker();
+                            self.install_corpus(items);
                             self.schedule_search_from_current_query();
                             self.last_action = format!(
                                 "Loaded snapshot: {} items [{}]",
-                                self.all_items.len(),
+                                self.indexed_count,
                                 self.scope.label()
                             );
                         }
@@ -839,26 +761,26 @@ impl AppState {
                         job_id,
                         items,
                         backend,
+                        unavailable_roots,
                     } => {
                         if self.active_index_job == Some(job_id) {
                             self.indexing_in_progress = false;
                             self.indexing_progress = 1.0;
                             self.indexing_phase = "done";
                             self.index_backend = backend;
-                            self.all_items = items;
-                            self.item_positions = crate::corpus::item_positions(&self.all_items);
-                            self.recompute_index_memory_bytes();
-                            self.recent_event_by_path.clear();
-                            self.changes_added_since_index = 0;
-                            self.changes_updated_since_index = 0;
-                            self.changes_deleted_since_index = 0;
-                            self.push_corpus_to_search_worker();
-                            if self.all_items.is_empty() && backend == IndexBackend::Detecting {
+                            self.install_corpus(items);
+                            if unavailable_roots > 0 {
+                                self.last_action = format!(
+                                    "Scan incomplete. Unavailable locations: {}. Showing {} items, including cached matches.",
+                                    unavailable_roots, self.indexed_count
+                                );
+                            } else if self.indexed_count == 0 && backend == IndexBackend::Detecting
+                            {
                                 self.last_action = "NTFS indexing unavailable (run elevated and ensure USN journal is available)".to_string();
                             } else {
                                 self.last_action = format!(
                                     "Indexed {} files [{}]",
-                                    self.all_items.len(),
+                                    self.indexed_count,
                                     self.scope.label()
                                 );
                             }
@@ -872,19 +794,10 @@ impl AppState {
                         deleted_paths,
                     } => {
                         if self.active_index_job == Some(job_id) {
-                            let (added, updated, deleted) =
-                                self.apply_index_delta(upserts, deleted_paths);
-                            self.changes_added_since_index += added;
-                            self.changes_updated_since_index += updated;
-                            self.changes_deleted_since_index += deleted;
+                            self.apply_index_delta(upserts, deleted_paths);
                             self.indexing_in_progress = false;
                             self.indexing_progress = 1.0;
                             self.indexing_phase = "live";
-                            self.last_action = format!(
-                                "Live index update: {} items [{}]",
-                                self.all_items.len(),
-                                self.scope.label()
-                            );
                         }
                     }
                 }
@@ -892,22 +805,24 @@ impl AppState {
         }
     }
 
-    fn recompute_index_memory_bytes(&mut self) {
-        self.index_memory_bytes = estimate_index_memory_bytes(&self.all_items);
-    }
-
-    fn push_corpus_to_search_worker(&self) {
-        let _ = self.search_tx.send(SearchWorkerMessage::SetCorpus {
-            items: self.all_items.clone(),
-            recent_event_by_path: self.recent_event_by_path.clone(),
-        });
+    fn install_corpus(&mut self, items: Vec<SearchItem>) {
+        self.corpus_id = self.corpus_id.wrapping_add(1);
+        self.indexed_count = items.len();
+        self.index_memory_bytes = estimate_index_memory_bytes(&items);
+        self.changes_added_since_index = 0;
+        self.changes_updated_since_index = 0;
+        self.changes_deleted_since_index = 0;
+        self.first_rows = Some(items.iter().take(VISIBLE_RESULTS_LIMIT).cloned().collect());
+        let _ = self
+            .search_tx
+            .send(SearchWorkerMessage::SetCorpus { items });
     }
 
     fn cancel_active_search(&mut self) {
-        self.active_search_job = None;
-        self.active_search_query = None;
+        if self.active_search_job.take().is_some() {
+            let _ = self.search_tx.send(SearchWorkerMessage::Cancel);
+        }
         self.active_search_cursor = 0;
-        let _ = self.search_tx.send(SearchWorkerMessage::Cancel);
     }
 
     fn schedule_search_from_current_query(&mut self) {
@@ -933,29 +848,27 @@ impl AppState {
         }
 
         if q.is_empty() && !self.latest_only_mode {
-            self.items = self
-                .all_items
-                .iter()
-                .take(VISIBLE_RESULTS_LIMIT)
-                .cloned()
-                .collect();
-            self.cancel_active_search();
-            self.clamp_selected();
+            if let Some(first_rows) = &self.first_rows {
+                self.items.clone_from(first_rows);
+                self.cancel_active_search();
+                self.clamp_selected();
+                return;
+            }
         } else {
             self.items.clear();
             self.selected = 0;
-            self.search_generation = self.search_generation.wrapping_add(1);
-            let generation = self.search_generation;
-            self.active_search_job = Some(generation);
-            self.active_search_query = Some(q);
-            self.active_search_cursor = 0;
-            let _ = self.search_tx.send(SearchWorkerMessage::Run {
-                generation,
-                query: self.query.trim().to_ascii_lowercase(),
-                latest_only_mode: self.latest_only_mode,
-                latest_window_secs: self.latest_window_secs,
-            });
         }
+
+        self.search_generation = self.search_generation.wrapping_add(1);
+        let generation = self.search_generation;
+        self.active_search_job = Some(generation);
+        self.active_search_cursor = 0;
+        let _ = self.search_tx.send(SearchWorkerMessage::Run {
+            generation,
+            query: q,
+            latest_only_mode: self.latest_only_mode,
+            latest_window_secs: self.latest_window_secs,
+        });
     }
 
     fn clamp_selected(&mut self) {
@@ -966,58 +879,24 @@ impl AppState {
         }
     }
 
-    fn apply_index_delta(
-        &mut self,
-        upserts: Vec<SearchItem>,
-        deleted_paths: Vec<String>,
-    ) -> (usize, usize, usize) {
+    fn apply_index_delta(&mut self, upserts: Vec<SearchItem>, deleted_paths: Vec<String>) {
+        self.cancel_active_search();
+        // A swap-remove can change the first page. Queue future empty searches behind this delta.
+        self.first_rows = None;
+        self.needs_search_refresh = true;
         let now_unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-
-        let deleted_paths: Vec<Box<str>> = deleted_paths
-            .into_iter()
-            .map(String::into_boxed_str)
-            .collect();
-        for path in &deleted_paths {
-            self.recent_event_by_path.remove(path.as_ref());
-        }
-        for upsert in &upserts {
-            if self.tracking_enabled {
-                let event_ts = if upsert.modified_unix_secs == UNKNOWN_TS {
-                    now_unix
-                } else {
-                    upsert.modified_unix_secs
-                };
-                self.recent_event_by_path
-                    .insert(upsert.path.clone(), event_ts);
-            }
-        }
-
-        self.cancel_active_search();
+            .map_or(0, |d| d.as_secs() as i64);
         let _ = self.search_tx.send(SearchWorkerMessage::ApplyDelta {
-            upserts: upserts.clone(),
-            deleted_paths: deleted_paths.clone(),
-            tracking_enabled: self.tracking_enabled,
+            upserts,
+            deleted_paths: deleted_paths
+                .into_iter()
+                .map(String::into_boxed_str)
+                .collect(),
+            corpus_id: self.corpus_id,
+            tracking_id: self.tracking_enabled.then_some(self.tracking_id),
             now_unix,
         });
-        let stats = crate::corpus::apply_delta(
-            &mut self.all_items,
-            &mut self.item_positions,
-            upserts,
-            &deleted_paths,
-        );
-        self.index_memory_bytes = self
-            .index_memory_bytes
-            .saturating_add(stats.bytes_added)
-            .saturating_sub(stats.bytes_removed);
-        self.needs_search_refresh = true;
-        if self.tracking_enabled {
-            (stats.added, stats.updated, stats.deleted)
-        } else {
-            (0, 0, 0)
-        }
     }
 }
 
@@ -1046,8 +925,10 @@ impl AppState {
             Self {
                 raw_query: String::new(),
                 query: String::new(),
-                all_items: Vec::new(),
-                item_positions: HashMap::new(),
+                indexed_count: 0,
+                first_rows: Some(Vec::new()),
+                corpus_id: 0,
+                tracking_id: 0,
                 items: Vec::new(),
                 selected: 0,
                 last_action: String::new(),
@@ -1061,6 +942,7 @@ impl AppState {
                 scope: SearchScope::CurrentFolder,
                 command_selected: 0,
                 index_rx: None,
+                run_index_job: |_, _, _, _| {},
                 index_cancel: None,
                 index_job_counter: 0,
                 active_index_job: None,
@@ -1084,7 +966,6 @@ impl AppState {
                 search_rx,
                 search_generation: 0,
                 active_search_job: None,
-                active_search_query: None,
                 active_search_cursor: 0,
                 needs_search_refresh: false,
                 next_search_refresh_at: Instant::now(),
@@ -1092,7 +973,6 @@ impl AppState {
                 latest_window_secs: DEFAULT_LATEST_WINDOW_SECS,
                 tracking_enabled: true,
                 result_rows: DEFAULT_RESULT_ROWS,
-                recent_event_by_path: HashMap::new(),
                 changes_added_since_index: 0,
                 changes_updated_since_index: 0,
                 changes_deleted_since_index: 0,
@@ -1110,7 +990,7 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::SearchItemKind;
+    use crate::{SearchItemKind, UNKNOWN_TS};
 
     fn item(path: &str) -> SearchItem {
         SearchItem {
@@ -1161,11 +1041,12 @@ mod tests {
             job_id: 1,
             items: vec![item("indexed-during-splash")],
             backend: IndexBackend::WalkDir,
+            unavailable_roots: 0,
         })
         .unwrap();
         app.process_index_events(&mut outcome);
         assert!(!app.indexing_in_progress);
-        assert_eq!(app.all_items[0].path.as_ref(), "indexed-during-splash");
+        assert_eq!(app.items[0].path.as_ref(), "indexed-during-splash");
         assert!(app.show_startup_about);
         assert_eq!(
             app.update_startup_about(start + Duration::from_secs(2)),
@@ -1220,6 +1101,7 @@ mod tests {
             job_id: 2,
             items: vec![item("new")],
             backend: IndexBackend::WalkDir,
+            unavailable_roots: 0,
         })
         .unwrap();
         let mut outcome = TickOutcome {
@@ -1257,9 +1139,157 @@ mod tests {
     }
 
     #[test]
+    fn switching_drive_applies_the_query_to_the_new_index() {
+        let (mut app, _) = AppState::test_state();
+        (app.search_tx, app.search_rx) = crate::search_worker::spawn_search_worker();
+        app.run_index_job = |scope, job_id, tx, _| {
+            assert_eq!(scope, SearchScope::Drive('D'));
+            tx.send(IndexEvent::Done {
+                job_id,
+                items: vec![item(r"D:\unrelated.txt"), item(r"D:\readme.md")],
+                backend: IndexBackend::WalkDir,
+                unavailable_roots: 0,
+            })
+            .unwrap();
+        };
+        app.on_query_changed("/d: ReadMe".into());
+        app.activate_selected_with(|_| panic!("scope command opened a result"));
+        assert_eq!(app.scope, SearchScope::Drive('D'));
+        assert_eq!(app.raw_query, "ReadMe");
+        assert_eq!(app.query, "ReadMe");
+        assert!(app.pending_query.is_none());
+
+        let mut outcome = TickOutcome {
+            visibility_changed: false,
+            focus_search: false,
+            should_quit: false,
+            window_mode_request: None,
+            renderer_mode_request: None,
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.indexing_in_progress {
+            assert!(Instant::now() < deadline, "index did not finish");
+            app.process_index_events(&mut outcome);
+            thread::yield_now();
+        }
+        let generation = app.active_search_job.expect("query was discarded");
+        loop {
+            if let SearchEvent::Done {
+                generation: completed,
+                items,
+            } = app.search_rx.recv_timeout(Duration::from_secs(5)).unwrap()
+            {
+                assert_eq!(completed, generation);
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].path.as_ref(), r"D:\readme.md");
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn scope_commands_retain_query_while_already_indexing() {
+        for (command, scope) in [
+            ("/d: ReadMe", SearchScope::Drive('D')),
+            ("/all ReadMe", SearchScope::AllLocalDrives),
+            ("/entire ReadMe", SearchScope::EntireCurrentDrive),
+        ] {
+            let (mut app, requests) = AppState::test_state();
+            app.scope = scope;
+            app.indexing_in_progress = true;
+            app.active_index_job = Some(7);
+            app.apply_raw_query(command.into(), true);
+            assert_eq!(app.raw_query, "ReadMe", "{command}");
+            assert_eq!(app.query, "ReadMe", "{command}");
+
+            let (tx, rx) = mpsc::channel();
+            app.index_rx = Some(rx);
+            tx.send(IndexEvent::Done {
+                job_id: 7,
+                items: vec![item("readme.txt"), item("other.txt")],
+                backend: IndexBackend::WalkDir,
+                unavailable_roots: 0,
+            })
+            .unwrap();
+            let mut outcome = TickOutcome {
+                visibility_changed: false,
+                focus_search: false,
+                should_quit: false,
+                window_mode_request: None,
+                renderer_mode_request: None,
+            };
+            app.process_index_events(&mut outcome);
+            assert!(
+                requests.try_iter().any(|message| matches!(message,
+                    SearchWorkerMessage::Run { query, .. } if query == "readme"
+                )),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn scope_command_without_query_stays_empty_while_indexing() {
+        let (mut app, _) = AppState::test_state();
+        app.scope = SearchScope::AllLocalDrives;
+        app.indexing_in_progress = true;
+        app.apply_raw_query("/all".into(), true);
+        assert!(app.raw_query.is_empty());
+        assert!(app.query.is_empty());
+    }
+
+    #[test]
+    fn navigation_targets_results_suggestions_and_quick_help() {
+        let (mut app, _) = AppState::test_state();
+        app.on_end();
+        assert_eq!(app.selected, 0);
+        app.items = vec![item("a"), item("b"), item("c")];
+        app.on_page_down();
+        app.on_move_down();
+        assert_eq!(app.selected, 2);
+        app.on_move_up();
+        assert_eq!(app.selected, 1);
+        app.raw_query = "/fu".into();
+        app.on_end();
+        assert_eq!(app.command_selected, 1);
+        app.on_page_up();
+        assert_eq!(app.command_selected, 0);
+        app.on_move_down();
+        app.on_move_down();
+        assert_eq!(app.command_selected, 1);
+        app.on_home();
+        app.show_quick_help_overlay = true;
+        app.show_startup_about = false;
+        app.on_move_down();
+        assert_eq!(app.quick_help_selected_action, 1);
+        assert_eq!(app.command_selected, 0);
+        app.on_move_up();
+        assert_eq!(app.quick_help_selected_action, 0);
+        assert_eq!(app.selected, 1);
+    }
+
+    #[test]
+    fn entering_a_suggestion_runs_only_the_selected_command() {
+        let (mut app, _) = AppState::test_state();
+        app.on_query_changed("/fu".into());
+        app.on_move_down();
+        app.activate_selected_with(|_| panic!("opened a result"));
+        assert!(matches!(
+            app.pending_window_mode_request,
+            Some(WindowModeRequest::ToggleFullHeight)
+        ));
+        assert!(app.raw_query.is_empty());
+        assert_eq!(app.command_selected, 0);
+        app.on_query_changed("/about /rows:8".into());
+        app.activate_selected_with(|_| panic!("opened a result"));
+        assert!(!app.show_about_overlay);
+        assert_eq!(app.result_rows, 8);
+    }
+
+    #[test]
     fn commands_still_execute_during_query_debounce() {
         let (mut app, _) = AppState::test_state();
-        app.all_items = vec![item("available.txt")];
+        app.install_corpus(vec![item("available.txt")]);
         app.on_query_changed("/rows 8".into());
         app.activate_selected_with(|_| panic!("command opened a result"));
         assert_eq!(app.result_rows, 8);
@@ -1297,21 +1327,22 @@ mod tests {
     }
 
     #[test]
-    fn live_delta_sends_only_changes_and_updates_memory_and_counts() {
+    fn index_is_moved_once_and_live_deltas_send_only_changes() {
         let (mut app, requests) = AppState::test_state();
-        app.all_items = vec![item("a"), item("b"), item("c")];
-        app.item_positions = crate::corpus::item_positions(&app.all_items);
-        app.recompute_index_memory_bytes();
+        let items = vec![item("a"), item("b"), item("c")];
+        let original = items.as_ptr();
+        app.install_corpus(items);
+        let SearchWorkerMessage::SetCorpus { items } = requests.recv().unwrap() else {
+            panic!("expected initial index");
+        };
         assert_eq!(
-            app.apply_index_delta(
-                vec![item("b"), item("new")],
-                vec!["a".into(), "missing".into()]
-            ),
-            (1, 1, 1)
+            items.as_ptr(),
+            original,
+            "index must be moved to the worker"
         );
-        assert_eq!(
-            app.index_memory_bytes,
-            estimate_index_memory_bytes(&app.all_items)
+        app.apply_index_delta(
+            vec![item("b"), item("new")],
+            vec!["a".into(), "missing".into()],
         );
         let mut deltas = 0;
         for request in requests.try_iter() {
@@ -1332,6 +1363,113 @@ mod tests {
         assert_eq!(deltas, 1);
         assert!(app.needs_search_refresh);
         app.activate_selected_with(|_| panic!("activated stale live result"));
+    }
+    #[test]
+    fn worker_keeps_empty_results_and_change_counts_current_after_deletion() {
+        let (mut app, _) = AppState::test_state();
+        (app.search_tx, app.search_rx) = crate::search_worker::spawn_search_worker();
+        app.install_corpus(vec![item("a"), item("b"), item("c")]);
+        app.schedule_search_from_current_query();
+        assert_eq!(app.items[0].path.as_ref(), "a");
+        app.apply_index_delta(
+            vec![item("b"), item("new")],
+            vec!["a".into(), "missing".into()],
+        );
+        app.schedule_search_from_current_query();
+        assert!(!app.results_ready());
+        while app.active_search_job.is_some() {
+            let event = app.search_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            app.handle_search_event(event);
+        }
+        assert_eq!(app.indexed_count, 3);
+        assert_eq!(
+            app.index_memory_bytes,
+            estimate_index_memory_bytes(&app.items)
+        );
+        assert_eq!(
+            (
+                app.changes_added_since_index,
+                app.changes_updated_since_index,
+                app.changes_deleted_since_index
+            ),
+            (1, 1, 1)
+        );
+        assert_eq!(
+            app.items
+                .iter()
+                .map(|item| item.path.as_ref())
+                .collect::<Vec<_>>(),
+            ["c", "b", "new"]
+        );
+        assert!(app.results_ready());
+    }
+
+    #[test]
+    fn tracking_toggle_replaces_an_inflight_empty_query_after_a_delta() {
+        let (mut app, requests) = AppState::test_state();
+        app.first_rows = None;
+        app.apply_raw_query("/track".into(), false);
+        let old = app.active_search_job.unwrap();
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(SearchWorkerMessage::Run { .. })
+        ));
+
+        app.activate_selected_with(|_| panic!("opened a stale result"));
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(SearchWorkerMessage::Cancel)
+        ));
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(SearchWorkerMessage::ClearRecentEvents)
+        ));
+        let new = app.active_search_job.unwrap();
+        assert_ne!(new, old);
+        assert!(
+            matches!(requests.try_recv(), Ok(SearchWorkerMessage::Run { generation, .. }) if generation == new)
+        );
+        app.handle_search_event(SearchEvent::Done {
+            generation: old,
+            items: vec![item("stale")],
+        });
+        assert!(!app.results_ready());
+        app.handle_search_event(SearchEvent::Done {
+            generation: new,
+            items: vec![item("current")],
+        });
+        assert!(app.results_ready());
+        assert_eq!(&*app.items[0].path, "current");
+    }
+
+    #[test]
+    fn delayed_delta_respects_tracking_reset_and_corpus_replacement() {
+        let (mut app, _) = AppState::test_state();
+        app.install_corpus(vec![item("old")]);
+        let corpus_id = app.corpus_id;
+        let tracking_id = Some(app.tracking_id);
+        let delta = || SearchEvent::DeltaApplied {
+            corpus_id,
+            tracking_id,
+            total: 2,
+            stats: crate::corpus::DeltaStats {
+                added: 1,
+                bytes_added: 50,
+                ..Default::default()
+            },
+        };
+        let bytes = app.index_memory_bytes;
+        app.execute_command(Command::ToggleTracking);
+        app.execute_command(Command::ToggleTracking);
+        app.handle_search_event(delta());
+        assert_eq!(app.index_memory_bytes, bytes + 50);
+        assert_eq!(app.changes_added_since_index, 0);
+        assert_eq!(app.last_action, "Tracking enabled");
+        app.install_corpus(vec![item("replacement")]);
+        let replaced_bytes = app.index_memory_bytes;
+        app.handle_search_event(delta());
+        assert_eq!(app.indexed_count, 1);
+        assert_eq!(app.index_memory_bytes, replaced_bytes);
     }
 }
 

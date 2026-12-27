@@ -10,7 +10,7 @@ mod imp {
     use std::thread;
     use std::time::Duration;
 
-    use crate::indexing::walk_root_with_progress;
+    use crate::indexing::Scan;
     use crate::storage::persist_scope_snapshot_async;
     use crate::{
         debug_log, IndexBackend, IndexEvent, SearchItem, SearchItemKind, SearchScope, UNKNOWN_TS,
@@ -46,8 +46,31 @@ mod imp {
         journal_id: u64,
         next_usn: i64,
         nodes: HashMap<u64, NtfsNode>,
-        path_cache: HashMap<u64, String>,
+        children: HashMap<u64, HashSet<u64>>,
         id_to_path: HashMap<u64, String>,
+    }
+
+    impl NtfsVolumeState {
+        fn insert_node(&mut self, id: u64, node: NtfsNode) {
+            let parent = node.parent_id;
+            if let Some(old) = self.nodes.insert(id, node) {
+                if old.parent_id == parent {
+                    return;
+                }
+                self.unlink_child(old.parent_id, id);
+            }
+            // Keep links even when the parent has not been enumerated yet.
+            self.children.entry(parent).or_default().insert(id);
+        }
+
+        fn unlink_child(&mut self, parent: u64, id: u64) {
+            if let Some(children) = self.children.get_mut(&parent) {
+                children.remove(&id);
+                if children.is_empty() {
+                    self.children.remove(&parent);
+                }
+            }
+        }
     }
 
     struct JournalBatch {
@@ -167,10 +190,11 @@ mod imp {
             return cancel.load(Ordering::Relaxed);
         }
 
-        let fallback_items: Vec<SearchItem> = fallback_roots
-            .iter()
-            .flat_map(|root| walk_root_with_progress(root, job_id, tx, cancel))
-            .collect();
+        let mut fallback = Scan::default();
+        for root in &fallback_roots {
+            fallback.walk_root(root, job_id, tx, cancel);
+        }
+        fallback.restore_unavailable_roots(&scope, roots, cancel);
         let backend = if fallback_roots.is_empty() {
             IndexBackend::NtfsUsnLive
         } else {
@@ -183,57 +207,44 @@ mod imp {
             tx,
             cancel,
             states,
-            fallback_items,
+            fallback,
             backend,
             &mut WindowsJournalIo,
         )
     }
 
-    fn run_live_states(
+    fn run_live_states<I: JournalIo>(
         scope: SearchScope,
         roots: &[String],
         job_id: u64,
         tx: &mpsc::Sender<IndexEvent>,
         cancel: &Arc<AtomicBool>,
         mut states: Vec<NtfsVolumeState>,
-        fallback_items: Vec<SearchItem>,
+        fallback: Scan,
         backend: IndexBackend,
-        io: &mut impl JournalIo,
+        io: &mut I,
     ) -> bool {
-        let initial = collect_scope_items(&scope, roots, &mut states, &fallback_items, cancel);
-        if cancel.load(Ordering::Relaxed) {
-            for state in states {
-                io.close(state.handle);
+        let publish = |states: &[NtfsVolumeState], io: &mut I| {
+            let items = collect_scope_items(&scope, roots, states, &fallback.items, cancel);
+            if cancel.load(Ordering::Relaxed) {
+                return false;
             }
-            return true;
-        }
-        io.snapshot(
-            scope.clone(),
-            roots.to_vec(),
-            initial.clone(),
-            cancel.clone(),
-        );
-        if cancel.load(Ordering::Relaxed) {
-            for state in states {
-                io.close(state.handle);
+            if fallback.unavailable_roots.is_empty() {
+                io.snapshot(scope.clone(), roots.to_vec(), items.clone(), cancel.clone());
             }
-            return true;
-        }
-        if tx
-            .send(IndexEvent::Done {
+            if cancel.load(Ordering::Relaxed) {
+                return false;
+            }
+            tx.send(IndexEvent::Done {
                 job_id,
-                items: initial,
+                items,
                 backend,
+                unavailable_roots: fallback.unavailable_roots.len(),
             })
-            .is_err()
-        {
-            for state in states {
-                io.close(state.handle);
-            }
-            return true;
-        }
+            .is_ok()
+        };
 
-        let mut keep_running = true;
+        let mut keep_running = publish(&states, io);
         while keep_running && !cancel.load(Ordering::Relaxed) {
             let mut recovered = false;
             for state in &mut states {
@@ -266,22 +277,7 @@ mod imp {
             }
 
             if recovered && keep_running && !cancel.load(Ordering::Relaxed) {
-                let items =
-                    collect_scope_items(&scope, roots, &mut states, &fallback_items, cancel);
-                if cancel.load(Ordering::Relaxed) {
-                    break;
-                }
-                io.snapshot(scope.clone(), roots.to_vec(), items.clone(), cancel.clone());
-                if cancel.load(Ordering::Relaxed) {
-                    break;
-                }
-                keep_running = tx
-                    .send(IndexEvent::Done {
-                        job_id,
-                        items,
-                        backend,
-                    })
-                    .is_ok();
+                keep_running = publish(&states, io);
             }
 
             if keep_running {
@@ -425,14 +421,13 @@ mod imp {
         let _ = unsafe { CloseHandle(handle) };
 
         let drive_prefix = format!("{}:\\", drive.to_ascii_uppercase());
-        let mut path_cache: HashMap<u64, String> = HashMap::new();
         let mut out = Vec::new();
 
         for (id, node) in &raw_nodes {
             if cancel.load(Ordering::Relaxed) {
                 return None;
             }
-            let path = materialize_full_path(*id, &raw_nodes, &mut path_cache, &drive_prefix);
+            let path = materialize_full_path(*id, &raw_nodes, &drive_prefix);
             out.push(SearchItem {
                 path: path.into_boxed_str(),
                 modified_unix_secs: node.modified_unix_secs,
@@ -474,11 +469,11 @@ mod imp {
             journal_id: journal.UsnJournalID,
             next_usn: journal.NextUsn,
             nodes,
-            path_cache: HashMap::new(),
+            children: HashMap::new(),
             id_to_path: HashMap::new(),
         };
 
-        initialize_id_path_map(&mut state, job_id, tx, cancel);
+        initialize_volume_indexes(&mut state, job_id, tx, cancel);
         if cancel.load(Ordering::Relaxed) {
             let _ = unsafe { CloseHandle(handle) };
             return None;
@@ -654,11 +649,7 @@ mod imp {
                 let id = rec.FileReferenceNumber;
 
                 if (reason & USN_REASON_FILE_DELETE) != 0 {
-                    let removed_ids =
-                        remove_ntfs_node_and_descendants(&mut state.nodes, id, cancel)?;
-                    if !removed_ids.is_empty() {
-                        deleted_ids.extend(removed_ids);
-                    }
+                    deleted_ids.extend(remove_ntfs_node_and_descendants(state, id, cancel)?);
                     offset += record_len;
                     continue;
                 }
@@ -684,7 +675,7 @@ mod imp {
                     });
 
                     if needs_update {
-                        state.nodes.insert(id, new_node);
+                        state.insert_node(id, new_node);
                         changed_ids.insert(id);
                     }
 
@@ -709,29 +700,31 @@ mod imp {
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
-        if !changed_ids.is_empty() || !deleted_ids.is_empty() {
-            state.path_cache.clear();
-        }
-
         let mut moved_dirs = Vec::new();
+        let mut directory_paths = HashMap::new();
         for &id in &changed_ids {
             if cancel.load(Ordering::Relaxed) {
                 return None;
             }
-            if !state.nodes.get(&id).is_some_and(|node| node.is_dir) {
+            let Some(node) = state.nodes.get(&id) else {
+                continue;
+            };
+            // With no published paths there are no stale descendants to refresh.
+            if !node.is_dir || state.id_to_path.is_empty() || !state.children.contains_key(&id) {
                 continue;
             }
-            let path =
-                materialize_full_path(id, &state.nodes, &mut state.path_cache, &state.drive_prefix);
-            if state.id_to_path.get(&id).is_some_and(|old| old != &path) {
+            let path = materialize_full_path(id, &state.nodes, &state.drive_prefix);
+            // A missing old path also covers a parent arriving after its children.
+            if state.id_to_path.get(&id) != Some(&path) {
                 moved_dirs.push(id);
             }
+            directory_paths.insert(id, path);
         }
         if !moved_dirs.is_empty() {
-            changed_ids.extend(ntfs_subtree_ids(&state.nodes, &moved_dirs, cancel)?);
+            changed_ids.extend(ntfs_subtree_ids(state, &moved_dirs, cancel)?);
         }
 
-        let mut deleted_paths = Vec::new();
+        let mut deleted_paths = Vec::with_capacity(deleted_ids.len());
         for removed_id in deleted_ids {
             if cancel.load(Ordering::Relaxed) {
                 return None;
@@ -741,7 +734,7 @@ mod imp {
             }
         }
 
-        let mut upserts = Vec::new();
+        let mut upserts = Vec::with_capacity(changed_ids.len());
         for id in changed_ids {
             if cancel.load(Ordering::Relaxed) {
                 return None;
@@ -750,8 +743,9 @@ mod imp {
                 continue;
             };
 
-            let path =
-                materialize_full_path(id, &state.nodes, &mut state.path_cache, &state.drive_prefix);
+            let path = directory_paths
+                .remove(&id)
+                .unwrap_or_else(|| materialize_full_path(id, &state.nodes, &state.drive_prefix));
             if let Some(old_path) = state.id_to_path.insert(id, path.clone()) {
                 if old_path != path {
                     deleted_paths.push(old_path);
@@ -771,58 +765,46 @@ mod imp {
     }
 
     fn remove_ntfs_node_and_descendants(
-        nodes: &mut HashMap<u64, NtfsNode>,
+        state: &mut NtfsVolumeState,
         id: u64,
         cancel: &AtomicBool,
     ) -> Option<Vec<u64>> {
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
-        match nodes.get(&id) {
+        let ids = match state.nodes.get(&id) {
             None => return Some(Vec::new()),
-            Some(node) if !node.is_dir => {
-                nodes.remove(&id);
-                return Some(vec![id]);
-            }
-            Some(_) => {}
-        }
-        let ids = ntfs_subtree_ids(nodes, &[id], cancel)?;
+            Some(node) if !node.is_dir || !state.children.contains_key(&id) => vec![id],
+            Some(_) => ntfs_subtree_ids(state, &[id], cancel)?,
+        };
         for id in &ids {
             if cancel.load(Ordering::Relaxed) {
                 return None;
             }
-            nodes.remove(id);
+            if let Some(node) = state.nodes.remove(id) {
+                state.unlink_child(node.parent_id, *id);
+            }
         }
         Some(ids)
     }
 
     fn ntfs_subtree_ids(
-        nodes: &HashMap<u64, NtfsNode>,
+        state: &NtfsVolumeState,
         roots: &[u64],
         cancel: &AtomicBool,
     ) -> Option<Vec<u64>> {
-        let mut children: HashMap<u64, Vec<u64>> = HashMap::new();
-        for (&id, node) in nodes {
-            if cancel.load(Ordering::Relaxed) {
-                return None;
-            }
-            children.entry(node.parent_id).or_default().push(id);
-        }
         let mut pending = roots.to_vec();
         let mut seen = HashSet::new();
         let mut ids = Vec::new();
-        let mut index = 0usize;
-        while index < pending.len() {
+        while let Some(id) = pending.pop() {
             if cancel.load(Ordering::Relaxed) {
                 return None;
             }
-            let id = pending[index];
-            index += 1;
-            if !seen.insert(id) || !nodes.contains_key(&id) {
+            if !seen.insert(id) || !state.nodes.contains_key(&id) {
                 continue;
             }
             ids.push(id);
-            if let Some(child_ids) = children.get(&id) {
+            if let Some(child_ids) = state.children.get(&id) {
                 pending.extend(child_ids);
             }
         }
@@ -832,7 +814,7 @@ mod imp {
     fn collect_scope_items(
         scope: &SearchScope,
         roots: &[String],
-        states: &mut [NtfsVolumeState],
+        states: &[NtfsVolumeState],
         fallback_items: &[SearchItem],
         cancel: &AtomicBool,
     ) -> Vec<SearchItem> {
@@ -842,24 +824,17 @@ mod imp {
     }
 
     fn collect_items_from_ntfs_states(
-        states: &mut [NtfsVolumeState],
+        states: &[NtfsVolumeState],
         cancel: &AtomicBool,
     ) -> Vec<SearchItem> {
-        let mut out = Vec::new();
-
+        let mut out = Vec::with_capacity(states.iter().map(|state| state.nodes.len()).sum());
         for state in states {
             for (id, node) in &state.nodes {
                 if cancel.load(Ordering::Relaxed) {
                     return out;
                 }
-                let path = materialize_full_path(
-                    *id,
-                    &state.nodes,
-                    &mut state.path_cache,
-                    &state.drive_prefix,
-                );
                 out.push(SearchItem {
-                    path: path.into_boxed_str(),
+                    path: state.id_to_path[id].as_str().into(),
                     modified_unix_secs: node.modified_unix_secs,
                     kind: search_item_kind(node),
                 });
@@ -869,24 +844,23 @@ mod imp {
         out
     }
 
-    fn initialize_id_path_map(
+    fn initialize_volume_indexes(
         state: &mut NtfsVolumeState,
         job_id: u64,
         tx: &mpsc::Sender<IndexEvent>,
         cancel: &AtomicBool,
     ) {
         state.id_to_path.clear();
+        state.id_to_path.reserve(state.nodes.len());
+        state.children.clear();
 
-        let ids: Vec<u64> = state.nodes.keys().copied().collect();
-
-        let ids_total = ids.len().max(1);
-
-        for (idx, id) in ids.into_iter().enumerate() {
+        let ids_total = state.nodes.len().max(1);
+        for (idx, (&id, node)) in state.nodes.iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
-            let path =
-                materialize_full_path(id, &state.nodes, &mut state.path_cache, &state.drive_prefix);
+            state.children.entry(node.parent_id).or_default().insert(id);
+            let path = materialize_full_path(id, &state.nodes, &state.drive_prefix);
             state.id_to_path.insert(id, path);
 
             if (idx + 1).is_multiple_of(5000) {
@@ -949,10 +923,10 @@ mod imp {
             journal_id: journal.UsnJournalID,
             next_usn: journal.NextUsn,
             nodes,
-            path_cache: HashMap::new(),
+            children: HashMap::new(),
             id_to_path: HashMap::new(),
         };
-        initialize_id_path_map(&mut replacement, job_id, tx, cancel);
+        initialize_volume_indexes(&mut replacement, job_id, tx, cancel);
         if cancel.load(Ordering::Relaxed) {
             io.close(new_handle);
             return false;
@@ -1140,39 +1114,34 @@ mod imp {
     fn materialize_full_path(
         id: u64,
         raw_nodes: &HashMap<u64, NtfsNode>,
-        path_cache: &mut HashMap<u64, String>,
         drive_prefix: &str,
     ) -> String {
-        if let Some(found) = path_cache.get(&id) {
-            return found.clone();
-        }
-
         let mut parts = Vec::new();
         let mut current = id;
-        let mut depth = 0usize;
+        let mut bytes = drive_prefix.len();
 
-        while depth < 1024 {
+        while parts.len() < 1024 {
             let Some(node) = raw_nodes.get(&current) else {
                 break;
             };
 
-            parts.push(node.name.clone());
+            bytes += node.name.len() + usize::from(!parts.is_empty());
+            parts.push(node.name.as_str());
             if node.parent_id == current {
                 break;
             }
 
             current = node.parent_id;
-            depth += 1;
         }
 
-        parts.reverse();
-        let path = if parts.is_empty() {
-            drive_prefix.to_string()
-        } else {
-            format!("{}{}", drive_prefix, parts.join("\\"))
-        };
-
-        path_cache.insert(id, path.clone());
+        let mut path = String::with_capacity(bytes);
+        path.push_str(drive_prefix);
+        for (index, part) in parts.iter().rev().enumerate() {
+            if index != 0 {
+                path.push('\\');
+            }
+            path.push_str(part);
+        }
         path
     }
 
@@ -1196,31 +1165,28 @@ mod imp {
         use super::*;
 
         fn state_with_nodes(drive: char, entries: &[(u64, u64, &str, bool)]) -> NtfsVolumeState {
-            let nodes = entries
-                .iter()
-                .map(|&(id, parent_id, name, is_dir)| {
-                    (
-                        id,
-                        NtfsNode {
-                            parent_id,
-                            name: name.to_string(),
-                            is_dir,
-                            modified_unix_secs: 0,
-                            file_attributes: 0,
-                        },
-                    )
-                })
-                .collect();
             let mut state = NtfsVolumeState {
                 drive_letter: drive,
                 drive_prefix: format!("{}:\\", drive),
                 handle: std::ptr::null_mut(),
                 journal_id: 7,
                 next_usn: 100,
-                nodes,
-                path_cache: HashMap::new(),
+                nodes: HashMap::with_capacity(entries.len()),
+                children: HashMap::new(),
                 id_to_path: HashMap::new(),
             };
+            for &(id, parent_id, name, is_dir) in entries {
+                state.insert_node(
+                    id,
+                    NtfsNode {
+                        parent_id,
+                        name: name.to_string(),
+                        is_dir,
+                        modified_unix_secs: 0,
+                        file_attributes: 0,
+                    },
+                );
+            }
             let changed_ids = state.nodes.keys().copied().collect();
             journal_batch_from_changes(
                 &mut state,
@@ -1230,6 +1196,63 @@ mod imp {
             )
             .unwrap();
             state
+        }
+
+        #[test]
+        fn late_parent_updates_nested_descendants_and_scope() {
+            let mut state =
+                state_with_nodes('C', &[(3, 2, "nested", true), (4, 3, "child.txt", false)]);
+            let (tx, _rx) = mpsc::channel();
+            initialize_volume_indexes(&mut state, 1, &tx, &AtomicBool::new(false));
+            check_parent_arrival(state);
+        }
+
+        #[test]
+        fn journal_created_orphan_updates_when_parent_arrives() {
+            // state_with_nodes feeds the initial entries through the journal handler.
+            check_parent_arrival(state_with_nodes(
+                'C',
+                &[(3, 2, "nested", true), (4, 3, "child.txt", false)],
+            ));
+        }
+
+        fn check_parent_arrival(mut state: NtfsVolumeState) {
+            assert_eq!(state.id_to_path[&4], r"C:\nested\child.txt");
+            state.insert_node(
+                2,
+                NtfsNode {
+                    parent_id: 0,
+                    name: "folder".to_string(),
+                    is_dir: true,
+                    modified_unix_secs: 0,
+                    file_attributes: 0,
+                },
+            );
+            let batch = journal_batch_from_changes(
+                &mut state,
+                HashSet::from([2]),
+                Vec::new(),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            assert_eq!(state.id_to_path[&4], r"C:\folder\nested\child.txt");
+            assert_eq!(state.children[&2], HashSet::from([3]));
+            assert!(batch
+                .deleted_paths
+                .contains(&"C:\\nested\\child.txt".to_string()));
+            assert!(batch
+                .upserts
+                .iter()
+                .any(|item| item.path.as_ref() == "C:\\folder\\nested\\child.txt"));
+            let filtered = filter_journal_batch_for_scope(
+                &SearchScope::CurrentFolder,
+                &["C:\\folder".to_string()],
+                batch,
+            );
+            assert!(filtered
+                .upserts
+                .iter()
+                .any(|item| item.path.as_ref() == "C:\\folder\\nested\\child.txt"));
         }
 
         #[test]
@@ -1274,7 +1297,7 @@ mod imp {
         fn cancelled_journal_batch_and_subtree_return_no_result() {
             let mut state = state_with_nodes('C', &[(1, 0, "folder", true), (2, 1, "file", false)]);
             let cancel = AtomicBool::new(true);
-            assert!(ntfs_subtree_ids(&state.nodes, &[1], &cancel).is_none());
+            assert!(ntfs_subtree_ids(&state, &[1], &cancel).is_none());
             assert!(journal_batch_from_changes(
                 &mut state,
                 HashSet::from([1]),
@@ -1282,7 +1305,7 @@ mod imp {
                 &cancel
             )
             .is_none());
-            assert!(remove_ntfs_node_and_descendants(&mut state.nodes, 1, &cancel).is_none());
+            assert!(remove_ntfs_node_and_descendants(&mut state, 1, &cancel).is_none());
             assert_eq!(state.nodes.len(), 2);
         }
 
@@ -1298,20 +1321,92 @@ mod imp {
             );
             let cancel = AtomicBool::new(false);
             assert_eq!(
-                remove_ntfs_node_and_descendants(&mut state.nodes, 99, &cancel),
+                remove_ntfs_node_and_descendants(&mut state, 99, &cancel),
                 Some(vec![])
             );
             assert_eq!(
-                remove_ntfs_node_and_descendants(&mut state.nodes, 3, &cancel),
+                remove_ntfs_node_and_descendants(&mut state, 3, &cancel),
                 Some(vec![3])
             );
             assert!(state.nodes.contains_key(&1));
             assert!(state.nodes.contains_key(&2));
-            let mut removed =
-                remove_ntfs_node_and_descendants(&mut state.nodes, 1, &cancel).unwrap();
+            let mut removed = remove_ntfs_node_and_descendants(&mut state, 1, &cancel).unwrap();
             removed.sort_unstable();
             assert_eq!(removed, vec![1, 2]);
             assert!(state.nodes.is_empty());
+            assert!(state.children.is_empty());
+        }
+
+        #[test]
+        fn same_batch_moves_are_visible_to_subsequent_directory_deletes() {
+            let mut state = state_with_nodes(
+                'C',
+                &[
+                    (1, 0, "old", true),
+                    (2, 0, "new", true),
+                    (3, 1, "moved", true),
+                    (4, 3, "child", false),
+                    (5, 2, "removed", false),
+                ],
+            );
+            let cancel = AtomicBool::new(false);
+            for (id, parent_id) in [(3, 2), (5, 1)] {
+                let mut node = state.nodes[&id].clone();
+                node.parent_id = parent_id;
+                state.insert_node(id, node);
+            }
+            let deleted = remove_ntfs_node_and_descendants(&mut state, 1, &cancel).unwrap();
+            assert_eq!(deleted, [1, 5]);
+            let batch =
+                journal_batch_from_changes(&mut state, HashSet::from([3, 5]), deleted, &cancel)
+                    .unwrap();
+            assert_eq!(batch.upserts.len(), 2);
+            assert_eq!(state.id_to_path[&4], r"C:\new\moved\child");
+            assert_eq!(
+                batch
+                    .deleted_paths
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<HashSet<_>>(),
+                HashSet::from([
+                    r"C:\old",
+                    r"C:\new\removed",
+                    r"C:\old\moved",
+                    r"C:\old\moved\child"
+                ])
+            );
+            assert_eq!(state.children[&2], HashSet::from([3]));
+            assert!(!state.children.contains_key(&1));
+            let mut deleted = remove_ntfs_node_and_descendants(&mut state, 2, &cancel).unwrap();
+            deleted.sort_unstable();
+            assert_eq!(deleted, [2, 3, 4]);
+            assert!(state.children.is_empty());
+        }
+
+        #[test]
+        fn deletion_handles_cycles_and_overlapping_roots_once() {
+            let mut state = state_with_nodes(
+                'C',
+                &[
+                    (1, 2, "a", true),
+                    (2, 1, "b", true),
+                    (3, 2, "child", false),
+                    (4, 4, "root", true),
+                ],
+            );
+            let cancel = AtomicBool::new(false);
+            let mut ids = ntfs_subtree_ids(&state, &[1, 2, 3, 4], &cancel).unwrap();
+            ids.sort_unstable();
+            assert_eq!(ids, [1, 2, 3, 4]);
+            let mut deleted = remove_ntfs_node_and_descendants(&mut state, 2, &cancel).unwrap();
+            deleted.sort_unstable();
+            assert_eq!(deleted, [1, 2, 3]);
+            assert_eq!(state.children, HashMap::from([(4, HashSet::from([4]))]));
+            assert_eq!(
+                remove_ntfs_node_and_descendants(&mut state, 4, &cancel).unwrap(),
+                [4]
+            );
+            assert!(state.nodes.is_empty() && state.children.is_empty());
         }
 
         #[test]
@@ -1324,7 +1419,9 @@ mod imp {
                     (3, 2, "file.txt", false),
                 ],
             );
-            state.nodes.get_mut(&2).unwrap().parent_id = 0;
+            let mut moved = state.nodes[&2].clone();
+            moved.parent_id = 0;
+            state.insert_node(2, moved);
             let batch = journal_batch_from_changes(
                 &mut state,
                 HashSet::from([2]),
@@ -1342,7 +1439,9 @@ mod imp {
                 .iter()
                 .all(|item| !path_is_in_folder_scope(&item.path, "C:\\scope")));
 
-            state.nodes.get_mut(&2).unwrap().parent_id = 1;
+            let mut moved = state.nodes[&2].clone();
+            moved.parent_id = 1;
+            state.insert_node(2, moved);
             let batch = journal_batch_from_changes(
                 &mut state,
                 HashSet::from([2]),
@@ -1363,8 +1462,7 @@ mod imp {
                 state_with_nodes('C', &[(1, 0, "one.txt", false)]),
                 state_with_nodes('D', &[(1, 0, "two.txt", false)]),
             ];
-            states[1].nodes.get_mut(&1).unwrap().name = "recovered.txt".to_string();
-            states[1].path_cache.clear();
+            states[1] = state_with_nodes('D', &[(1, 0, "recovered.txt", false)]);
             let fallback = [SearchItem {
                 path: "E:\\fallback.txt".into(),
                 modified_unix_secs: 0,
@@ -1373,7 +1471,7 @@ mod imp {
             let items = collect_scope_items(
                 &SearchScope::AllLocalDrives,
                 &[],
-                &mut states,
+                &states,
                 &fallback,
                 &AtomicBool::new(false),
             );

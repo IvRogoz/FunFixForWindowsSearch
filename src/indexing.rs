@@ -52,6 +52,16 @@ pub(crate) fn run_index_job(
         ));
     }
 
+    run_fallback_index_job(scope, roots, job_id, tx, cancel);
+}
+
+pub(crate) fn run_fallback_index_job(
+    scope: SearchScope,
+    roots: Vec<String>,
+    job_id: u64,
+    tx: mpsc::Sender<IndexEvent>,
+    cancel: Arc<AtomicBool>,
+) {
     let _ = tx.send(IndexEvent::Progress {
         job_id,
         current: 0,
@@ -69,37 +79,38 @@ pub(crate) fn run_index_job(
     if cancel.load(Ordering::Relaxed) {
         return;
     }
-    let (items, backend) =
-        index_files_for_scope_with_progress(scope.clone(), &roots, job_id, &tx, &cancel);
+    let (scan, backend) = index_files_for_scope_with_progress(&scope, &roots, job_id, &tx, &cancel);
     if cancel.load(Ordering::Relaxed) {
         return;
     }
-    persist_scope_snapshot_async(scope.clone(), roots, items.clone(), cancel.clone());
+    if scan.unavailable_roots.is_empty() {
+        persist_scope_snapshot_async(scope.clone(), roots, scan.items.clone(), cancel.clone());
+    }
     if cancel.load(Ordering::Relaxed) {
         return;
     }
     debug_log(&format!(
         "run_index_job finished job_id={} items={} backend= {}",
         job_id,
-        items.len(),
+        scan.items.len(),
         backend.label()
     ));
     let _ = tx.send(IndexEvent::Done {
         job_id,
-        items,
+        items: scan.items,
         backend,
+        unavailable_roots: scan.unavailable_roots.len(),
     });
 }
 
 fn index_files_for_scope_with_progress(
-    scope: SearchScope,
+    scope: &SearchScope,
     roots: &[String],
     job_id: u64,
     tx: &mpsc::Sender<IndexEvent>,
     cancel: &AtomicBool,
-) -> (Vec<SearchItem>, IndexBackend) {
-    let mut out = Vec::new();
-    let mut scanned = 0usize;
+) -> (Scan, IndexBackend) {
+    let mut scan = Scan::default();
     let mut used_ntfs = false;
     let mut used_walkdir = false;
 
@@ -107,39 +118,22 @@ fn index_files_for_scope_with_progress(
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        let Some(drive_letter) = drive_letter_from_root_str(&root) else {
-            used_walkdir = true;
-            let items = walk_root_with_progress(root, job_id, tx, cancel);
-            scanned += items.len();
-            out.extend(items);
-            continue;
-        };
-
-        let volume_root = format!("{}:\\", drive_letter);
-
-        if let Some(mut ntfs_items) = try_index_ntfs_volume(&volume_root, job_id, tx, cancel) {
+        let items = drive_letter_from_root_str(root)
+            .and_then(|letter| try_index_ntfs_volume(&format!("{letter}:\\"), job_id, tx, cancel));
+        if let Some(mut items) = items {
             used_ntfs = true;
-
             if matches!(scope, SearchScope::CurrentFolder) {
-                let prefix = normalized_folder_prefix(&root);
-                ntfs_items.retain(|item| path_starts_with_folder(item.path.as_ref(), &prefix));
+                let prefix = normalized_folder_prefix(root);
+                items.retain(|item| path_starts_with_folder(item.path.as_ref(), &prefix));
             }
-
-            scanned += ntfs_items.len();
-            out.extend(ntfs_items);
-
-            continue;
+            scan.items.extend(items);
+        } else {
+            used_walkdir = true;
+            scan.walk_root(root, job_id, tx, cancel);
         }
-
-        if cancel.load(Ordering::Relaxed) {
-            break;
-        }
-        used_walkdir = true;
-        let items = walk_root_with_progress(root, job_id, tx, cancel);
-        scanned += items.len();
-        out.extend(items);
     }
-
+    scan.restore_unavailable_roots(scope, roots, cancel);
+    let scanned = scan.items.len();
     let _ = tx.send(IndexEvent::Progress {
         job_id,
         current: scanned,
@@ -155,24 +149,93 @@ fn index_files_for_scope_with_progress(
     } else {
         IndexBackend::Detecting
     };
-    (out, backend)
+    (scan, backend)
 }
 
-pub(crate) fn walk_root_with_progress(
+#[derive(Default)]
+pub(crate) struct Scan {
+    pub(crate) items: Vec<SearchItem>,
+    pub(crate) unavailable_roots: Vec<String>,
+}
+
+impl Scan {
+    pub(crate) fn walk_root(
+        &mut self,
+        root: &str,
+        job_id: u64,
+        tx: &mpsc::Sender<IndexEvent>,
+        cancel: &AtomicBool,
+    ) {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        match walk_root_with_progress(root, job_id, tx, cancel) {
+            Ok(items) => self.items.extend(items),
+            Err(error) => {
+                debug_log(&format!("Cannot scan {root}: {error}"));
+                self.unavailable_roots.push(normalized_folder_prefix(root));
+            }
+        }
+    }
+
+    pub(crate) fn restore_unavailable_roots(
+        &mut self,
+        scope: &SearchScope,
+        roots: &[String],
+        cancel: &AtomicBool,
+    ) {
+        if self.unavailable_roots.is_empty() || cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Some(cached) = load_scope_snapshot(scope, roots) {
+            if self.unavailable_roots.len() == roots.len() {
+                self.items = cached;
+                return;
+            }
+            // A mixed scan may already have fresh entries for the other drives.
+            self.items.extend(
+                cached
+                    .into_iter()
+                    .take_while(|_| !cancel.load(Ordering::Relaxed))
+                    .filter(|item| {
+                        let path = normalized_folder_prefix(&item.path);
+                        self.unavailable_roots
+                            .iter()
+                            .any(|root| path.starts_with(root))
+                    }),
+            );
+        }
+    }
+}
+
+fn walk_root_with_progress(
     root: &str,
     job_id: u64,
     tx: &mpsc::Sender<IndexEvent>,
     cancel: &AtomicBool,
-) -> Vec<SearchItem> {
+) -> Result<Vec<SearchItem>, walkdir::Error> {
     let mut items = Vec::new();
-    for entry in WalkDir::new(root)
-        .follow_links(false)
-        .into_iter()
-        .filter_map(Result::ok)
-    {
+    for entry in WalkDir::new(root).follow_links(false) {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
+        let entry = match entry {
+            Ok(entry) => entry,
+            // Protected descendants and files removed during a walk are expected.
+            Err(err)
+                if err.depth() > 0
+                    && err.path().is_some()
+                    && err.io_error().is_some_and(|e| {
+                        matches!(
+                            e.kind(),
+                            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
+                        )
+                    }) =>
+            {
+                continue
+            }
+            Err(err) => return Err(err),
+        };
         if !entry.file_type().is_file() && !entry.file_type().is_dir() {
             continue;
         }
@@ -186,7 +249,7 @@ pub(crate) fn walk_root_with_progress(
             });
         }
     }
-    items
+    Ok(items)
 }
 
 fn search_item_from_walkdir_entry(entry: &walkdir::DirEntry) -> SearchItem {
@@ -293,7 +356,7 @@ mod tests {
     #[test]
     fn cancelled_walk_returns_no_items() {
         let (tx, rx) = mpsc::channel();
-        let items = walk_root_with_progress(".", 1, &tx, &AtomicBool::new(true));
+        let items = walk_root_with_progress(".", 1, &tx, &AtomicBool::new(true)).unwrap();
         assert!(items.is_empty());
         assert!(rx.try_recv().is_err());
     }
@@ -314,7 +377,8 @@ mod tests {
         std::fs::write(&file, "test").unwrap();
         let (tx, _rx) = mpsc::channel();
         let items =
-            walk_root_with_progress(root.to_str().unwrap(), 1, &tx, &AtomicBool::new(false));
+            walk_root_with_progress(root.to_str().unwrap(), 1, &tx, &AtomicBool::new(false))
+                .unwrap();
         assert!(items
             .iter()
             .any(|item| item.path.as_ref() == file.to_str().unwrap()

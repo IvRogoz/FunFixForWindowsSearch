@@ -26,7 +26,7 @@ pub(crate) fn draw(
         draw_prompt(ui, app);
         remaining_h -= 58.0;
 
-        if app.indexing_in_progress || app.active_search_query.is_some() {
+        if app.indexing_in_progress || app.active_search_job.is_some() {
             ui.add_space(4.0);
             draw_progress(ui, app);
             remaining_h -= 38.0;
@@ -98,7 +98,7 @@ fn draw_progress(ui: &mut egui::Ui, app: &AppState) {
             egui::Color32::from_rgb(178, 126, 28),
         )
     } else {
-        let total = app.all_items.len().max(1);
+        let total = app.indexed_count.max(1);
         (
             "search".to_string(),
             (app.active_search_cursor as f32 / total as f32).clamp(0.0, 1.0),

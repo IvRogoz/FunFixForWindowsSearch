@@ -82,7 +82,6 @@ impl LiveJob {
                 self.search_tx
                     .send(SearchWorkerMessage::SetCorpus {
                         items: items.clone(),
-                        recent_event_by_path: HashMap::new(),
                     })
                     .unwrap();
                 self.items.clear();
@@ -107,7 +106,8 @@ impl LiveJob {
                             .cloned()
                             .map(String::into_boxed_str)
                             .collect(),
-                        tracking_enabled: true,
+                        corpus_id: 1,
+                        tracking_id: Some(1),
                         now_unix: std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .unwrap()

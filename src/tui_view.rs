@@ -22,7 +22,7 @@ pub(crate) fn draw(frame: &mut ratatui::Frame<'_>, app: &AppState) {
         .constraints([
             Constraint::Length(3),
             Constraint::Length(
-                if app.indexing_in_progress || app.active_search_query.is_some() {
+                if app.indexing_in_progress || app.active_search_job.is_some() {
                     3
                 } else {
                     0
@@ -159,8 +159,8 @@ fn draw_progress(frame: &mut ratatui::Frame<'_>, area: Rect, app: &AppState) {
             app.indexing_progress,
             Color::Rgb(178, 126, 28),
         )
-    } else if app.active_search_query.is_some() {
-        let total = app.all_items.len().max(1);
+    } else if app.active_search_job.is_some() {
+        let total = app.indexed_count.max(1);
         (
             "search".to_string(),
             (app.active_search_cursor as f32 / total as f32).clamp(0.0, 1.0),

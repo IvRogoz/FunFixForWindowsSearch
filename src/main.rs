@@ -479,7 +479,7 @@ impl eframe::App for RustSearchEguiApp {
 
         let repaint_after = if self.panel_anim_last_tick.is_some()
             || self.runtime.indexing_in_progress
-            || self.runtime.active_search_query.is_some()
+            || self.runtime.active_search_job.is_some()
         {
             POLL_INTERVAL_ACTIVE
         } else if self.runtime.panel_visible {
@@ -768,6 +768,7 @@ pub(crate) enum IndexEvent {
         job_id: u64,
         items: Vec<SearchItem>,
         backend: IndexBackend,
+        unavailable_roots: usize,
     },
     Delta {
         job_id: u64,

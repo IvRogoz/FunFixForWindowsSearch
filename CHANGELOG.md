@@ -1,5 +1,37 @@
 # Changelog
 
+## v0.1.14 - 2026-12-27
+
+### Fixed
+
+- Keep search terms after `/d:`, `/all` and `/entire` switch the search location. The terms stay editable and apply when indexing finishes, even if a scan was already running.
+- Report incomplete scans and recover cached matches only for unavailable locations. Keep fresh results for the remaining locations and preserve the last complete snapshot.
+- Correct nested paths and folder search results when NTFS reports a parent directory after its children.
+- Discard stale search results after `/track` and prevent delayed updates from changing the counts for a replacement index.
+
+### Performance
+
+- Buffer snapshot reads and writes while keeping the existing file format and atomic replacement.
+- Keep the full searchable index in the search worker. The interface retains up to 600 preview rows.
+- Prepare wildcard patterns once per query, reuse matching buffers and avoid scanning filenames twice during plain-text searches.
+- Rank recent changes before copying the final `/latest` results. Follow parent-child links to update moved or deleted folders without scanning the entire volume for descendants.
+
+The table shows median times from five paired local runs on 100,000 synthetic paths. The baseline includes the scope and indexing fixes above. The comparison isolates the optimization work within this release. Results vary with hardware, paths and query.
+
+| Operation | Before | After |
+| --- | ---: | ---: |
+| Save a snapshot | 912.4 ms | 12.7 ms |
+| Load a snapshot | 724.6 ms | 23.0 ms |
+| Search for `*.rs` with no matches | 99.7 ms | 29.1 ms |
+| Plain-text search with no matches | 10.1 ms | 6.0 ms |
+| Select 600 `/latest` results from 100,000 eligible items | 8.7 ms | 0.8 ms |
+
+### Verified
+
+- All 76 regular tests passed in both debug and release builds.
+- The separate live NTFS journal test passed. It covered file changes, moves across the search boundary, 128-file bursts, search updates, 15 seconds of idle polling without snapshot writes, cancellation and index replacement.
+- Journal resets and drive disconnections were tested in simulations only.
+
 ## v0.1.13 - 2026-11-27
 
 ### Added
